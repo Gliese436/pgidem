@@ -32,3 +32,23 @@ func SQL(table string) (string, error) {
 	}
 	return strings.NewReplacer("{{table}}", quoted, "{{index}}", index).Replace(initSQL), nil
 }
+
+// DistributedSQL returns SQL followed by a statement that turns the table into
+// a Citus distributed table sharded by subject. It requires the citus
+// extension and is safe to run again on an already distributed table. Set
+// pgidem.Config.Distributed when using it.
+func DistributedSQL(table string) (string, error) {
+	ddl, err := SQL(table)
+	if err != nil {
+		return "", err
+	}
+	if table == "" {
+		table = "pgidem_keys"
+	}
+	quoted, _ := store.QuoteTable(table) // already validated by SQL
+	literal := "'" + strings.ReplaceAll(quoted, "'", "''") + "'"
+	return ddl + `
+SELECT create_distributed_table(` + literal + `, 'subject')
+WHERE NOT EXISTS (SELECT FROM pg_dist_partition WHERE logicalrelid = ` + literal + `::regclass);
+`, nil
+}

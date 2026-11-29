@@ -1,0 +1,111 @@
+# pgidem
+
+[한국어](README.ko.md)
+
+Transactional idempotency keys for Go APIs, backed by PostgreSQL.
+
+A client attaches an idempotency key to a request that must not run twice,
+such as a payment, and reuses the key when it retries. `pgidem` runs the
+request once, stores its response **in the same transaction as the work**, and
+replays that response to every retry.
+
+> Status: experimental. The API may change before v1.
+
+## Install
+
+```sh
+go get github.com/Gliese436/pgidem
+```
+
+Requires Go 1.23+ and PostgreSQL 14+.
+
+## Usage
+
+Create the table once, with your migrations:
+
+```go
+ddl, _ := schema.SQL("pgidem_keys") // or schema.DistributedSQL for Citus
+```
+
+Then wrap each write that must run at most once:
+
+```go
+store, err := pgidem.New(pgidem.Config{
+	Secret:      secret,               // 32+ random bytes, shared by all instances
+	LockTimeout: 2 * time.Second,      // optional: bound waits on in-flight duplicates
+})
+
+tx, _ := pool.Begin(ctx)
+defer tx.Rollback(ctx)
+
+res, err := store.Do(ctx, pgxidem.Wrap(tx), pgidem.Key{
+	Subject: userID,                            // keys are unique per subject
+	Value:   r.Header.Get("Idempotency-Key"),
+	Scope:   "orders.create",
+	Request: canonicalBody,                     // a different body under the same key is a conflict
+}, func(ctx context.Context) (pgidem.Response, error) {
+	order, err := createOrder(ctx, tx, ...)
+	if err != nil {
+		return pgidem.Response{}, err           // rolled back: the client may retry
+	}
+	return pgidem.Response{Status: 201, Body: mustJSON(order)}, nil
+})
+if err != nil {
+	return err
+}
+if err := tx.Commit(ctx); err != nil {
+	return err
+}
+// res.Replayed reports whether this is a stored response.
+```
+
+Use `sqlidem.Wrap(tx)` for `database/sql` (pgx/stdlib or lib/pq).
+`DoMany` guards one operation with several keys, such as a batch request.
+Run `store.Cleanup` periodically to delete expired keys, and `store.Check`
+once at startup.
+
+## Guarantees
+
+- **At most once per key.** The key, the response and the work commit or roll
+  back together. A failed request leaves no trace, so a retry runs it again.
+- **Concurrent duplicates wait, then replay.** A second request with the same
+  key waits on the first one's row lock, then replays its response, or runs
+  itself if the first rolled back.
+- **Across processes and servers.** Guarantees come from PostgreSQL's primary
+  key and row locks, not from the Go process.
+- **No deadlocks between keys** in `DoMany`, which claims keys in a fixed order.
+  Locks your operation takes on its own rows are still yours to order.
+
+## Errors
+
+| Error | Meaning | Typical HTTP mapping |
+|---|---|---|
+| `ErrConflict` | Key reused with a different request (or a different key group in `DoMany`) | 409 or 422 |
+| `ErrInvalidKey` | Empty, too long or non-printable key; duplicate key in `DoMany` | 400 |
+| `ErrInProgress` | Another request held the key longer than `LockTimeout` | 409 + `Retry-After` |
+| `ErrRetry` | Serialization failure or deadlock; nothing ran twice | retry in a new transaction |
+| `ErrNotPrimary` | The database does not accept writes | 503 |
+
+Driver errors stay reachable with `errors.As`. After any error from `Do`,
+roll back the transaction.
+
+## Supported configurations
+
+| Configuration | Support |
+|---|---|
+| Single PostgreSQL primary | Supported. |
+| Read replicas | `Do` must run on the primary. On a replica or a `READ ONLY` transaction it returns `ErrNotPrimary`; `Check` reports it at startup. |
+| `READ COMMITTED` (default) | Supported. |
+| `REPEATABLE READ`, `SERIALIZABLE` | Safe, but a waiting duplicate gets `ErrRetry` instead of a replay. Retry in a new transaction. |
+| Citus | Supported with `schema.DistributedSQL` and `Config.Distributed`. The table is sharded by `subject`. `Cleanup` then deletes all expired keys in one statement and ignores `limit`. |
+| Multi-master (BDR, pgEdge/Spock, bidirectional logical replication) | **Not supported.** Nodes do not share unique constraints in real time, so two nodes can accept the same key and both run the request. If you must, route every write for a subject to the same node. |
+
+## Testing
+
+```sh
+docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
+PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
+```
+
+Set `PGIDEM_TEST_CITUS_URL` to run the Citus tests against a `citusdata/citus`
+container.

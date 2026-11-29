@@ -1,0 +1,101 @@
+# pgidem
+
+[English](README.md)
+
+PostgreSQL 트랜잭션 안에서 API 요청의 중복 실행을 막고 첫 응답을 재생하는 Go 라이브러리입니다.
+
+결제처럼 두 번 실행되면 안 되는 요청에 클라이언트가 멱등 키를 붙이고, 재시도할 때 같은 키를 다시 보냅니다.
+`pgidem`은 요청을 한 번만 실행하고, 그 응답을 **실제 작업과 같은 트랜잭션에** 저장한 뒤, 이후 재시도에는 저장된 응답을 돌려줍니다.
+
+> 상태: 실험 단계입니다. v1 전까지 API가 바뀔 수 있습니다.
+
+## 설치
+
+```sh
+go get github.com/Gliese436/pgidem
+```
+
+Go 1.23 이상, PostgreSQL 14 이상이 필요합니다.
+
+## 사용법
+
+마이그레이션에 테이블을 한 번 추가합니다.
+
+```go
+ddl, _ := schema.SQL("pgidem_keys") // Citus라면 schema.DistributedSQL
+```
+
+한 번만 실행돼야 하는 쓰기를 감쌉니다.
+
+```go
+store, err := pgidem.New(pgidem.Config{
+	Secret:      secret,               // 32바이트 이상 난수, 모든 인스턴스가 공유
+	LockTimeout: 2 * time.Second,      // 선택: 진행 중인 중복 요청을 기다리는 시간 상한
+})
+
+tx, _ := pool.Begin(ctx)
+defer tx.Rollback(ctx)
+
+res, err := store.Do(ctx, pgxidem.Wrap(tx), pgidem.Key{
+	Subject: userID,                            // 키는 주체(사용자)별로 구분됩니다
+	Value:   r.Header.Get("Idempotency-Key"),
+	Scope:   "orders.create",
+	Request: canonicalBody,                     // 같은 키에 다른 본문이면 충돌입니다
+}, func(ctx context.Context) (pgidem.Response, error) {
+	order, err := createOrder(ctx, tx, ...)
+	if err != nil {
+		return pgidem.Response{}, err           // 롤백되므로 클라이언트가 다시 시도할 수 있습니다
+	}
+	return pgidem.Response{Status: 201, Body: mustJSON(order)}, nil
+})
+if err != nil {
+	return err
+}
+if err := tx.Commit(ctx); err != nil {
+	return err
+}
+// res.Replayed가 true이면 저장된 응답입니다.
+```
+
+`database/sql`(pgx/stdlib, lib/pq)을 쓰면 `sqlidem.Wrap(tx)`를 사용합니다.
+배치 요청처럼 작업 하나를 키 여러 개로 보호하려면 `DoMany`를 씁니다.
+만료된 키는 `store.Cleanup`을 주기적으로 실행해 지우고, 시작할 때 `store.Check`로 설정을 한 번 확인합니다.
+
+## 보장
+
+- **키당 최대 한 번 실행.** 키, 응답, 실제 작업이 함께 커밋되거나 함께 롤백됩니다. 실패한 요청은 흔적이 남지 않아 재시도하면 다시 실행됩니다.
+- **동시 중복 요청은 기다렸다가 재생.** 같은 키의 두 번째 요청은 첫 요청의 행 잠금을 기다린 뒤 그 응답을 재생합니다. 첫 요청이 롤백되면 자신이 실행합니다.
+- **프로세스와 서버를 넘어서 유지.** 보장은 Go 프로세스가 아니라 PostgreSQL의 기본 키와 행 잠금에서 나옵니다.
+- **`DoMany`의 키끼리는 교착이 없음.** 키를 항상 정해진 순서로 잡습니다. 작업 안에서 잠그는 도메인 행의 순서는 사용하는 쪽이 정해야 합니다.
+
+## 오류
+
+| 오류 | 의미 | 일반적인 HTTP 매핑 |
+|---|---|---|
+| `ErrConflict` | 같은 키를 다른 요청에 재사용함 (`DoMany`에서는 다른 키 묶음) | 409 또는 422 |
+| `ErrInvalidKey` | 비었거나 너무 길거나 출력할 수 없는 문자가 있는 키, `DoMany`의 중복 키 | 400 |
+| `ErrInProgress` | 다른 요청이 `LockTimeout`보다 오래 키를 잡고 있음 | 409 + `Retry-After` |
+| `ErrRetry` | 직렬화 실패 또는 교착. 중복 실행은 없었음 | 새 트랜잭션으로 재시도 |
+| `ErrNotPrimary` | 데이터베이스가 쓰기를 받지 않음 | 503 |
+
+드라이버 오류는 `errors.As`로 그대로 꺼낼 수 있습니다. `Do`가 오류를 돌려주면 트랜잭션을 롤백하세요.
+
+## 지원 구성
+
+| 구성 | 지원 여부 |
+|---|---|
+| 단일 PostgreSQL primary | 지원합니다. |
+| 읽기 복제본 | `Do`는 primary에서 실행해야 합니다. 복제본이나 `READ ONLY` 트랜잭션에서는 `ErrNotPrimary`를 돌려주고, `Check`로 시작 시점에 확인할 수 있습니다. |
+| `READ COMMITTED` (기본값) | 지원합니다. |
+| `REPEATABLE READ`, `SERIALIZABLE` | 안전하지만, 기다리던 중복 요청은 재생 대신 `ErrRetry`를 받습니다. 새 트랜잭션으로 재시도하세요. |
+| Citus | `schema.DistributedSQL`과 `Config.Distributed`로 지원합니다. 테이블은 `subject`로 분산됩니다. 이때 `Cleanup`은 만료된 키를 한 문장으로 모두 지우고 `limit`은 무시합니다. |
+| 멀티 마스터 (BDR, pgEdge/Spock, 양방향 논리 복제) | **지원하지 않습니다.** 노드끼리 유니크 제약을 실시간으로 공유하지 않아서, 두 노드가 같은 키를 받으면 둘 다 실행할 수 있습니다. 꼭 써야 한다면 같은 `subject`의 쓰기를 항상 같은 노드로 보내세요. |
+
+## 테스트
+
+```sh
+docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
+PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
+```
+
+Citus 테스트는 `citusdata/citus` 컨테이너를 띄우고 `PGIDEM_TEST_CITUS_URL`을 지정하면 실행됩니다.

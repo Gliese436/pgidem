@@ -1,9 +1,18 @@
 name: CI
 
+# Runs once per pull request update. Pushes to main are not tested again,
+# documentation-only changes are skipped, and a newer push cancels the run
+# still in progress for the same pull request.
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -33,12 +42,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: [stable]
-        postgres: ["14", "15", "16", "17"]
         include:
-          # Minimum Go version from go.mod.
-          - go: "1.23.x"
-            postgres: "17"
+          # Oldest and newest supported PostgreSQL on the latest Go,
+          # plus the minimum Go version from go.mod.
+          - { go: stable, postgres: "14" }
+          - { go: stable, postgres: "17" }
+          - { go: "1.23.x", postgres: "17" }
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
@@ -61,3 +70,28 @@ jobs:
           go-version: ${{ matrix.go }}
       - name: go test -race
         run: go test -race -count=3 ./...
+
+  citus:
+    runs-on: ubuntu-latest
+    services:
+      citus:
+        image: citusdata/citus:13
+        env:
+          POSTGRES_PASSWORD: pgidem
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Only the Citus tests run in this job; the others skip without their URL.
+      PGIDEM_TEST_CITUS_URL: postgres://postgres:pgidem@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: go test -race (Citus)
+        run: go test -race -count=1 -run Citus -v ./test/integration/
