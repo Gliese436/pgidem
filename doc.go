@@ -15,15 +15,19 @@
 //
 // When two requests with the same key arrive at the same time, the second one
 // waits on the row lock held by the first, then replays the first response
-// once it commits, or runs itself if the first rolls back. Use lock_timeout
-// or a context deadline to bound that wait.
+// once it commits, or runs itself if the first rolls back. Set
+// Config.LockTimeout to bound that wait; Do then returns ErrInProgress.
 //
 // These guarantees come from PostgreSQL, not from the Go process, so they hold
 // across goroutines, processes and servers that share one primary database.
 // Do expects READ COMMITTED, PostgreSQL's default. Under REPEATABLE READ or
 // SERIALIZABLE the waiting request fails with a serialization error (SQLSTATE
 // 40001) instead of replaying; nothing runs twice, and a retry in a new
-// transaction replays the stored response.
+// transaction replays the stored response. Such failures, and deadlocks, are
+// reported as ErrRetry.
+//
+// DoMany guards one operation with several keys and claims them in a fixed
+// order, so overlapping key sets never deadlock on each other.
 //
 // The table layout is provided by the schema package. Driver adapters live in
 // pgxidem (pgx v5) and sqlidem (database/sql).

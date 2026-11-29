@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"time"
 
 	"github.com/Gliese436/pgidem/internal/fingerprint"
@@ -48,6 +50,16 @@ type Config struct {
 	// bytes shared by every instance. Without it, anyone who can read the table
 	// can test guesses about the requests behind stored fingerprints.
 	Secret []byte
+	// LockTimeout bounds how long a request waits for another request holding
+	// the same key. When it expires, Do returns ErrInProgress. Zero keeps the
+	// transaction's own lock_timeout setting. A small value such as 1ms makes
+	// duplicates fail fast instead of holding a connection while they wait.
+	// The setting applies only while keys are claimed and is restored after.
+	LockTimeout time.Duration
+	// Distributed marks the table as a Citus distributed table (see
+	// schema.DistributedSQL). Cleanup then deletes all expired keys in one
+	// statement, because Citus does not support its row-locking subquery.
+	Distributed bool
 }
 
 // Key identifies one idempotent request.
@@ -80,9 +92,11 @@ type Result struct {
 
 // Store runs idempotent operations against one table.
 type Store struct {
-	stmt   store.Statements
-	ttl    time.Duration
-	secret []byte
+	stmt        store.Statements
+	ttl         time.Duration
+	secret      []byte
+	lockTimeout string // "" when Config.LockTimeout is zero
+	distributed bool
 }
 
 // New validates cfg and returns a Store.
@@ -96,11 +110,18 @@ func New(cfg Config) (*Store, error) {
 	if cfg.TTL < time.Millisecond {
 		return nil, errors.New("pgidem: TTL must be at least 1ms")
 	}
+	if cfg.LockTimeout < 0 || (cfg.LockTimeout > 0 && cfg.LockTimeout < time.Millisecond) {
+		return nil, errors.New("pgidem: LockTimeout must be zero or at least 1ms")
+	}
 	stmt, err := store.New(cfg.Table)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...)}, nil
+	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...), distributed: cfg.Distributed}
+	if cfg.LockTimeout > 0 {
+		s.lockTimeout = strconv.FormatInt(cfg.LockTimeout.Milliseconds(), 10) + "ms"
+	}
+	return s, nil
 }
 
 // Do runs fn at most once per key and stores its response in tx.
@@ -109,71 +130,186 @@ func New(cfg Config) (*Store, error) {
 // it back when Do or fn fails. A failed fn leaves nothing behind once the
 // transaction rolls back, so the client may retry.
 func (s *Store) Do(ctx context.Context, tx DB, key Key, fn func(ctx context.Context) (Response, error)) (Result, error) {
-	if err := validate(key); err != nil {
-		return Result{}, err
-	}
-	hash := fingerprint.Sum(s.secret, key.Scope, key.Request)
-
-	stored, status, body, err := s.claim(ctx, tx, key, hash)
+	results, err := s.DoMany(ctx, tx, []Key{key}, func(ctx context.Context) ([]Response, error) {
+		resp, err := fn(ctx)
+		return []Response{resp}, err
+	})
 	if err != nil {
 		return Result{}, err
 	}
-	if !fingerprint.Equal(hash, stored) {
-		return Result{}, ErrConflict
+	return results[0], nil
+}
+
+// DoMany is Do for an operation guarded by several keys, such as a batch
+// request with one key per item. It claims the keys in a fixed order, so two
+// transactions using overlapping keys never deadlock on each other's keys.
+//
+// fn runs at most once and must return one Response per key, in the order of
+// keys. Either every key replays or fn runs for all of them: keys that were
+// completed by different earlier calls are reported as ErrConflict.
+func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
+	if len(keys) == 0 {
+		return nil, ErrInvalidKey
 	}
-	if status != nil {
-		return Result{Response: Response{Status: int(*status), Body: body}, Replayed: true}, nil
+	order := make([]int, len(keys))
+	for i := range keys {
+		if err := validate(keys[i]); err != nil {
+			return nil, err
+		}
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		ka, kb := keys[order[a]], keys[order[b]]
+		if ka.Subject != kb.Subject {
+			return ka.Subject < kb.Subject
+		}
+		return ka.Value < kb.Value
+	})
+	for i := 1; i < len(order); i++ {
+		if prev, cur := keys[order[i-1]], keys[order[i]]; prev.Subject == cur.Subject && prev.Value == cur.Value {
+			return nil, ErrInvalidKey
+		}
 	}
 
-	resp, err := fn(ctx)
+	rows := make([]row, len(keys))
+	if err := s.claimAll(ctx, tx, keys, order, rows); err != nil {
+		return nil, err
+	}
+	completed := 0
+	for i := range rows {
+		if !fingerprint.Equal(rows[i].want, rows[i].stored) {
+			return nil, ErrConflict
+		}
+		if rows[i].status != nil {
+			completed++
+		}
+	}
+	results := make([]Result, len(keys))
+	switch completed {
+	case len(keys):
+		for i, r := range rows {
+			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body}, Replayed: true}
+		}
+		return results, nil
+	case 0:
+	default:
+		return nil, ErrConflict
+	}
+
+	resps, err := fn(ctx)
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
-	if resp.Body == nil {
-		// A nil slice would be stored as NULL, which means "not completed".
-		resp.Body = []byte{}
+	if len(resps) != len(keys) {
+		return nil, fmt.Errorf("pgidem: operation returned %d responses for %d keys", len(resps), len(keys))
 	}
-	if _, err := tx.Exec(ctx, s.stmt.Save, key.Subject, key.Value, int32(resp.Status), resp.Body, s.ttl.Milliseconds()); err != nil {
-		return Result{}, fmt.Errorf("pgidem: save response: %w", err)
+	for _, i := range order {
+		resp := resps[i]
+		if resp.Body == nil {
+			// A nil slice would be stored as NULL, which means "not completed".
+			resp.Body = []byte{}
+		}
+		if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(resp.Status), resp.Body, s.ttl.Milliseconds()); err != nil {
+			return nil, classify("save response", err)
+		}
+		results[i] = Result{Response: resp}
 	}
-	return Result{Response: resp}, nil
+	return results, nil
+}
+
+type row struct {
+	want, stored []byte
+	status       *int32
+	body         []byte
+}
+
+// claimAll claims keys in the given order, applying LockTimeout around it.
+func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, rows []row) error {
+	if s.lockTimeout != "" {
+		var prev, set string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('lock_timeout'), set_config('lock_timeout', $1, true)`,
+			s.lockTimeout).Scan(&prev, &set); err != nil {
+			return classify("set lock_timeout", err)
+		}
+		defer func() {
+			// Best effort: if a claim failed, the transaction is aborted anyway.
+			_, _ = tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, prev)
+		}()
+	}
+	for _, i := range order {
+		r := &rows[i]
+		r.want = fingerprint.Sum(s.secret, keys[i].Scope, keys[i].Request)
+		if err := s.claim(ctx, tx, keys[i], r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // claim inserts or takes over the key, or reads it if another request holds it.
-func (s *Store) claim(ctx context.Context, tx DB, key Key, hash []byte) (stored []byte, status *int32, body []byte, err error) {
+func (s *Store) claim(ctx context.Context, tx DB, key Key, r *row) error {
+	var err error
 	// Two attempts: the row can be removed by Cleanup between the two
 	// statements if it expired in that instant.
 	for range 2 {
-		err = tx.QueryRow(ctx, s.stmt.Claim, key.Subject, key.Value, hash, s.ttl.Milliseconds()).
-			Scan(&stored, &status, &body)
+		err = tx.QueryRow(ctx, s.stmt.Claim, key.Subject, key.Value, r.want, s.ttl.Milliseconds()).
+			Scan(&r.stored, &r.status, &r.body)
 		if !errors.Is(err, ErrNoRows) {
 			break
 		}
 		// An unexpired key exists. The claim statement waited for its lock;
 		// a new statement sees the committed row.
-		err = tx.QueryRow(ctx, s.stmt.Load, key.Subject, key.Value).Scan(&stored, &status, &body)
+		err = tx.QueryRow(ctx, s.stmt.Load, key.Subject, key.Value).Scan(&r.stored, &r.status, &r.body)
 		if !errors.Is(err, ErrNoRows) {
 			break
 		}
 	}
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("pgidem: claim key: %w", err)
+		return classify("claim key", err)
 	}
-	return stored, status, body, nil
+	return nil
 }
 
-// Cleanup deletes up to limit expired keys and returns how many were removed.
-// Rows locked by in-flight requests are skipped. Run it periodically; db does
-// not need to be a transaction.
+// Cleanup deletes expired keys and returns how many were removed. Run it
+// periodically; db does not need to be a transaction.
+//
+// On a regular table it deletes at most limit keys and skips rows locked by
+// in-flight requests. On a distributed table (Config.Distributed) it deletes
+// every expired key and ignores limit.
 func (s *Store) Cleanup(ctx context.Context, db DB, limit int) (int64, error) {
 	if limit < 1 {
 		return 0, errors.New("pgidem: cleanup limit must be positive")
 	}
-	n, err := db.Exec(ctx, s.stmt.Cleanup, limit)
+	var n int64
+	var err error
+	if s.distributed {
+		n, err = db.Exec(ctx, s.stmt.CleanupAll)
+	} else {
+		n, err = db.Exec(ctx, s.stmt.Cleanup, limit)
+	}
 	if err != nil {
-		return 0, fmt.Errorf("pgidem: cleanup: %w", err)
+		return 0, classify("cleanup", err)
 	}
 	return n, nil
+}
+
+// ErrNoTable is returned by Check when the configured table does not exist.
+var ErrNoTable = errors.New("pgidem: table does not exist")
+
+// Check verifies that db accepts writes and that the table exists. Call it
+// once at startup; Do does not repeat these checks.
+func (s *Store) Check(ctx context.Context, db DB) error {
+	var standby, exists bool
+	if err := db.QueryRow(ctx, s.stmt.Check).Scan(&standby, &exists); err != nil {
+		return classify("check", err)
+	}
+	if standby {
+		return ErrNotPrimary
+	}
+	if !exists {
+		return ErrNoTable
+	}
+	return nil
 }
 
 func validate(key Key) error {

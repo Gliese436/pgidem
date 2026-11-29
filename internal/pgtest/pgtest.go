@@ -5,6 +5,9 @@
 //
 //	docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
 //	PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
+//
+// Citus tests are skipped unless PGIDEM_TEST_CITUS_URL points to a database
+// with the citus extension available (citusdata/citus works as a single node).
 package pgtest
 
 import (
@@ -19,8 +22,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// EnvURL names the environment variable holding the test database URL.
-const EnvURL = "PGIDEM_TEST_DATABASE_URL"
+// Environment variables holding the test database URLs.
+const (
+	EnvURL      = "PGIDEM_TEST_DATABASE_URL"
+	EnvCitusURL = "PGIDEM_TEST_CITUS_URL"
+)
 
 // DB is a connection pool plus a pgidem table in a schema private to one test.
 type DB struct {
@@ -32,9 +38,20 @@ type DB struct {
 // New creates a fresh schema with a pgidem table and drops it when t ends.
 func New(t testing.TB) *DB {
 	t.Helper()
-	url := os.Getenv(EnvURL)
+	return create(t, EnvURL, schema.SQL, "")
+}
+
+// NewCitus is New for a Citus distributed table.
+func NewCitus(t testing.TB) *DB {
+	t.Helper()
+	return create(t, EnvCitusURL, schema.DistributedSQL, "CREATE EXTENSION IF NOT EXISTS citus")
+}
+
+func create(t testing.TB, env string, ddlFor func(string) (string, error), setup string) *DB {
+	t.Helper()
+	url := os.Getenv(env)
 	if url == "" {
-		t.Skip(EnvURL + " is not set")
+		t.Skip(env + " is not set")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -51,9 +68,14 @@ func New(t testing.TB) *DB {
 	}
 	name := "pgidem_test_" + hex.EncodeToString(suffix[:])
 	table := name + ".keys"
-	ddl, err := schema.SQL(table)
+	ddl, err := ddlFor(table)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if setup != "" {
+		if _, err := pool.Exec(ctx, setup); err != nil {
+			t.Fatalf("pgtest: setup: %v", err)
+		}
 	}
 	if _, err := pool.Exec(ctx, `CREATE SCHEMA "`+name+`"`); err != nil {
 		t.Fatalf("pgtest: create schema: %v", err)

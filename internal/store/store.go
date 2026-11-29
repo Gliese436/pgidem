@@ -8,6 +8,10 @@ import (
 )
 
 // Statements holds the SQL for one configured table.
+//
+// Timestamps come from the database clock, so instances with skewed clocks
+// agree. statement_timestamp() is used instead of clock_timestamp() because
+// Citus rejects volatile functions in distributed modifications.
 type Statements struct {
 	// Claim inserts a fresh key, or takes over an expired one.
 	// Args: subject, key, request_hash, ttl in milliseconds.
@@ -21,6 +25,11 @@ type Statements struct {
 	Save string
 	// Cleanup deletes up to N expired keys, skipping rows that are in use. Args: limit.
 	Cleanup string
+	// CleanupAll deletes every expired key in one statement, for distributed
+	// tables where Cleanup's locking subquery is not supported. No args.
+	CleanupAll string
+	// Check reports whether the server is a standby and whether the table exists. No args.
+	Check string
 }
 
 // New returns the statements for table, which may be schema-qualified ("app.idempotency_keys").
@@ -30,26 +39,32 @@ func New(table string) (Statements, error) {
 		return Statements{}, err
 	}
 	return Statements{
-		Claim: `INSERT INTO ` + t + ` AS k (subject, key, request_hash, expires_at)
-VALUES ($1, $2, $3, clock_timestamp() + $4::bigint * interval '1 millisecond')
+		// The conflict branch refers only to excluded.* values: Citus allows
+		// no non-immutable function calls in DO UPDATE.
+		Claim: `INSERT INTO ` + t + ` AS k (subject, key, request_hash, created_at, expires_at)
+VALUES ($1, $2, $3, statement_timestamp(), statement_timestamp() + $4::bigint * interval '1 millisecond')
 ON CONFLICT (subject, key) DO UPDATE
 SET request_hash = excluded.request_hash, status = NULL, response = NULL,
-    created_at = clock_timestamp(), expires_at = excluded.expires_at
-WHERE k.expires_at <= clock_timestamp()
+    created_at = excluded.created_at, expires_at = excluded.expires_at
+WHERE k.expires_at <= excluded.created_at
 RETURNING request_hash, status, response`,
 
 		Load: `SELECT request_hash, status, response FROM ` + t + `
 WHERE subject = $1 AND key = $2`,
 
 		Save: `UPDATE ` + t + ` SET status = $3, response = $4,
-    expires_at = clock_timestamp() + $5::bigint * interval '1 millisecond'
+    expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond'
 WHERE subject = $1 AND key = $2`,
 
 		Cleanup: `DELETE FROM ` + t + ` WHERE (subject, key) IN (
 SELECT subject, key FROM ` + t + `
-WHERE expires_at <= clock_timestamp()
+WHERE expires_at <= statement_timestamp()
 ORDER BY expires_at LIMIT $1
 FOR UPDATE SKIP LOCKED)`,
+
+		CleanupAll: `DELETE FROM ` + t + ` WHERE expires_at <= statement_timestamp()`,
+
+		Check: `SELECT pg_is_in_recovery(), to_regclass('` + strings.ReplaceAll(t, `'`, `''`) + `') IS NOT NULL`,
 	}, nil
 }
 
