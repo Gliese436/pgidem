@@ -1,0 +1,163 @@
+package pgidem_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/Gliese436/pgidem"
+)
+
+// fakeDB emulates the pgidem table for one transaction. It does not model
+// locking or expiry; those are covered by the integration tests.
+type fakeDB struct {
+	rows map[string]*fakeRow
+}
+
+type fakeRow struct {
+	hash   []byte
+	status *int32
+	body   []byte
+}
+
+func newFakeDB() *fakeDB { return &fakeDB{rows: map[string]*fakeRow{}} }
+
+func id(args []any) string { return args[0].(string) + "\x00" + args[1].(string) }
+
+func (f *fakeDB) QueryRow(_ context.Context, sql string, args ...any) pgidem.Row {
+	switch {
+	case strings.HasPrefix(sql, "INSERT"):
+		if _, ok := f.rows[id(args)]; ok {
+			return scanner{err: pgidem.ErrNoRows}
+		}
+		r := &fakeRow{hash: args[2].([]byte)}
+		f.rows[id(args)] = r
+		return scanner{row: r}
+	case strings.HasPrefix(sql, "SELECT"):
+		if r, ok := f.rows[id(args)]; ok {
+			return scanner{row: r}
+		}
+		return scanner{err: pgidem.ErrNoRows}
+	}
+	return scanner{err: errors.New("unexpected query")}
+}
+
+func (f *fakeDB) Exec(_ context.Context, sql string, args ...any) (int64, error) {
+	if !strings.HasPrefix(sql, "UPDATE") {
+		return 0, errors.New("unexpected exec")
+	}
+	r := f.rows[id(args)]
+	status := args[2].(int32)
+	r.status, r.body = &status, args[3].([]byte)
+	return 1, nil
+}
+
+type scanner struct {
+	row *fakeRow
+	err error
+}
+
+func (s scanner) Scan(dest ...any) error {
+	if s.err != nil {
+		return s.err
+	}
+	*dest[0].(*[]byte) = s.row.hash
+	*dest[1].(**int32) = s.row.status
+	*dest[2].(*[]byte) = s.row.body
+	return nil
+}
+
+func newStore(t *testing.T) *pgidem.Store {
+	t.Helper()
+	s, err := pgidem.New(pgidem.Config{Secret: []byte("test-secret")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestDoRunsOnceAndReplays(t *testing.T) {
+	s, db, ctx := newStore(t), newFakeDB(), context.Background()
+	key := pgidem.Key{Subject: "u1", Value: "k1", Scope: "orders.create", Request: []byte(`{"amount":100}`)}
+	calls := 0
+	fn := func(context.Context) (pgidem.Response, error) {
+		calls++
+		return pgidem.Response{Status: 201, Body: []byte(`{"id":1}`)}, nil
+	}
+
+	first, err := s.Do(ctx, db, key, fn)
+	if err != nil || first.Replayed || first.Status != 201 {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := s.Do(ctx, db, key, fn)
+	if err != nil || !second.Replayed || second.Status != 201 || string(second.Body) != `{"id":1}` {
+		t.Fatalf("second: %+v %v", second, err)
+	}
+	if calls != 1 {
+		t.Fatalf("fn ran %d times, want 1", calls)
+	}
+}
+
+func TestDoConflict(t *testing.T) {
+	s, db, ctx := newStore(t), newFakeDB(), context.Background()
+	ok := func(context.Context) (pgidem.Response, error) { return pgidem.Response{Status: 200}, nil }
+	key := pgidem.Key{Subject: "u1", Value: "k1", Scope: "orders.create", Request: []byte("a")}
+	if _, err := s.Do(ctx, db, key, ok); err != nil {
+		t.Fatal(err)
+	}
+
+	changedBody := key
+	changedBody.Request = []byte("b")
+	if _, err := s.Do(ctx, db, changedBody, ok); !errors.Is(err, pgidem.ErrConflict) {
+		t.Fatalf("different request: %v, want ErrConflict", err)
+	}
+	changedScope := key
+	changedScope.Scope = "coupons.redeem"
+	if _, err := s.Do(ctx, db, changedScope, ok); !errors.Is(err, pgidem.ErrConflict) {
+		t.Fatalf("different scope: %v, want ErrConflict", err)
+	}
+	otherSubject := key
+	otherSubject.Subject = "u2"
+	if res, err := s.Do(ctx, db, otherSubject, ok); err != nil || res.Replayed {
+		t.Fatalf("other subject must not share keys: %+v %v", res, err)
+	}
+}
+
+func TestDoEmptyBodyIsCompleted(t *testing.T) {
+	s, db, ctx := newStore(t), newFakeDB(), context.Background()
+	key := pgidem.Key{Subject: "u1", Value: "k1"}
+	noContent := func(context.Context) (pgidem.Response, error) { return pgidem.Response{Status: 204}, nil }
+	if _, err := s.Do(ctx, db, key, noContent); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Do(ctx, db, key, func(context.Context) (pgidem.Response, error) {
+		t.Fatal("fn must not run again")
+		return pgidem.Response{}, nil
+	})
+	if err != nil || !res.Replayed || res.Status != 204 {
+		t.Fatalf("replay: %+v %v", res, err)
+	}
+}
+
+func TestDoInvalidKey(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	for _, key := range []pgidem.Key{
+		{Subject: "", Value: "k"},
+		{Subject: "u", Value: ""},
+		{Subject: "u", Value: "has space"},
+		{Subject: "u", Value: strings.Repeat("k", pgidem.MaxKeyLen+1)},
+	} {
+		if _, err := s.Do(ctx, newFakeDB(), key, nil); !errors.Is(err, pgidem.ErrInvalidKey) {
+			t.Errorf("%q/%q: %v, want ErrInvalidKey", key.Subject, key.Value, err)
+		}
+	}
+}
+
+func TestNewRejectsBadTable(t *testing.T) {
+	for _, table := range []string{"a.b.c", ".x", "x."} {
+		if _, err := pgidem.New(pgidem.Config{Table: table}); err == nil {
+			t.Errorf("table %q accepted", table)
+		}
+	}
+}

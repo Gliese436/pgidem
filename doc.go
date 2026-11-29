@@ -1,0 +1,30 @@
+// Package pgidem makes API requests idempotent using a PostgreSQL table.
+//
+// A client attaches an idempotency key to a request that must not run twice,
+// such as a payment, and sends the same key again when it retries. Do records
+// the key, runs the request once, and stores its response in the caller's
+// transaction. A retry with the same key and the same request receives the
+// stored response instead of running again.
+//
+// Because the key and the response are written in the same transaction as the
+// work itself, they commit or roll back together:
+//
+//   - If the work commits, the key and its response are committed with it.
+//   - If the work fails and the transaction rolls back, the key disappears
+//     too, and a retry runs the request again.
+//
+// When two requests with the same key arrive at the same time, the second one
+// waits on the row lock held by the first, then replays the first response
+// once it commits, or runs itself if the first rolls back. Use lock_timeout
+// or a context deadline to bound that wait.
+//
+// These guarantees come from PostgreSQL, not from the Go process, so they hold
+// across goroutines, processes and servers that share one primary database.
+// Do expects READ COMMITTED, PostgreSQL's default. Under REPEATABLE READ or
+// SERIALIZABLE the waiting request fails with a serialization error (SQLSTATE
+// 40001) instead of replaying; nothing runs twice, and a retry in a new
+// transaction replays the stored response.
+//
+// The table layout is provided by the schema package. Driver adapters live in
+// pgxidem (pgx v5) and sqlidem (database/sql).
+package pgidem
