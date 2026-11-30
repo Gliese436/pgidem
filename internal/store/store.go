@@ -23,6 +23,20 @@ type Statements struct {
 	// so a slow request is still remembered for the full TTL after it finishes.
 	// Args: subject, key, status, response, ttl in milliseconds.
 	Save string
+	// ClaimMany is Claim for several keys in one statement, for regular
+	// (not distributed) tables. Rows are inserted in the order of the input
+	// arrays, so locks are taken in that order. An unexpired key is locked
+	// but not changed, as with Claim.
+	// Args: subjects, keys, request hashes in hex (all TextArray), ttl in ms.
+	// Returns one row: a JSON array of [subject, key] for the keys claimed.
+	ClaimMany string
+	// LoadMany is Load for several keys. Args: subjects, keys (TextArray).
+	// Returns one row: a JSON array of objects with s (subject), k (key),
+	// h (request hash in hex), st (status) and r (response in base64).
+	LoadMany string
+	// SaveMany is Save for several keys. Args: subjects, keys, statuses,
+	// responses in base64 (all TextArray), ttl in ms.
+	SaveMany string
 	// Cleanup deletes up to N expired keys, skipping rows that are in use. Args: limit.
 	Cleanup string
 	// CleanupDistributed is Cleanup for Citus distributed tables, which do not
@@ -60,6 +74,28 @@ WHERE subject = $1 AND key = $2`,
 		Save: `UPDATE ` + t + ` SET status = $3, response = $4,
     expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond'
 WHERE subject = $1 AND key = $2`,
+
+		ClaimMany: `WITH claimed AS (
+INSERT INTO ` + t + ` AS k (subject, key, request_hash, created_at, expires_at)
+SELECT u.subject, u.key, decode(u.hash, 'hex'),
+       statement_timestamp(), statement_timestamp() + $4::bigint * interval '1 millisecond'
+FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS u(subject, key, hash, ord)
+ORDER BY u.ord
+ON CONFLICT (subject, key) DO UPDATE
+SET request_hash = excluded.request_hash, status = NULL, response = NULL,
+    created_at = excluded.created_at, expires_at = excluded.expires_at
+WHERE k.expires_at <= excluded.created_at
+RETURNING k.subject, k.key)
+SELECT coalesce(json_agg(json_build_array(subject, key)), '[]')::text FROM claimed`,
+
+		LoadMany: `SELECT coalesce(json_agg(json_build_object('s', k.subject, 'k', k.key,
+    'h', encode(k.request_hash, 'hex'), 'st', k.status, 'r', encode(k.response, 'base64'))), '[]')::text
+FROM ` + t + ` k JOIN unnest($1::text[], $2::text[]) AS u(subject, key) USING (subject, key)`,
+
+		SaveMany: `UPDATE ` + t + ` AS k SET status = u.status, response = decode(u.response, 'base64'),
+    expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond'
+FROM unnest($1::text[], $2::text[], $3::int[], $4::text[]) AS u(subject, key, status, response)
+WHERE k.subject = u.subject AND k.key = u.key`,
 
 		Cleanup: `DELETE FROM ` + t + ` WHERE (subject, key) IN (
 SELECT subject, key FROM ` + t + `
@@ -120,6 +156,29 @@ problems(p) AS (
 SELECT pg_is_in_recovery(), t.oid IS NOT NULL,
        CASE WHEN t.oid IS NULL THEN '' ELSE coalesce((SELECT string_agg(p, '; ') FROM problems), '') END
 FROM t`
+
+// TextArray encodes ss as a PostgreSQL array literal, for a parameter cast
+// to text[] or int[]. Sending arrays as text works with every driver,
+// including database/sql drivers that cannot bind Go slices.
+func TextArray(ss []string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, s := range ss {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('"')
+		for j := 0; j < len(s); j++ {
+			if s[j] == '"' || s[j] == '\\' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(s[j])
+		}
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return b.String()
+}
 
 // QuoteTable quotes a table name of the form "table" or "schema.table".
 func QuoteTable(name string) (string, error) {

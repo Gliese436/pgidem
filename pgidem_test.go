@@ -2,6 +2,9 @@ package pgidem_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -28,8 +31,53 @@ func newFakeDB() *fakeDB { return &fakeDB{rows: map[string]*fakeRow{}} }
 
 func id(args []any) string { return args[0].(string) + "\x00" + args[1].(string) }
 
+// parseArray decodes the array literals pgidem sends for batch statements.
+func parseArray(lit string) []string {
+	var out []string
+	for i := 1; i < len(lit)-1; i++ { // inside the braces; elements are quoted
+		var b strings.Builder
+		for i++; lit[i] != '"'; i++ {
+			if lit[i] == '\\' {
+				i++
+			}
+			b.WriteByte(lit[i])
+		}
+		out = append(out, b.String())
+		i++ // the comma or closing brace
+	}
+	return out
+}
+
 func (f *fakeDB) QueryRow(_ context.Context, sql string, args ...any) pgidem.Row {
 	switch {
+	case strings.HasPrefix(sql, "WITH claimed"): // ClaimMany
+		subjects, keys, hashes := parseArray(args[0].(string)), parseArray(args[1].(string)), parseArray(args[2].(string))
+		claimed := [][2]string{}
+		for j := range subjects {
+			k := subjects[j] + "\x00" + keys[j]
+			if _, ok := f.rows[k]; ok {
+				continue
+			}
+			h, _ := hex.DecodeString(hashes[j])
+			f.rows[k] = &fakeRow{hash: h}
+			claimed = append(claimed, [2]string{subjects[j], keys[j]})
+		}
+		out, _ := json.Marshal(claimed)
+		return scanner{json: string(out)}
+	case strings.HasPrefix(sql, "SELECT coalesce"): // LoadMany
+		subjects, keys := parseArray(args[0].(string)), parseArray(args[1].(string))
+		loaded := []map[string]any{}
+		for j := range subjects {
+			if r, ok := f.rows[subjects[j]+"\x00"+keys[j]]; ok {
+				l := map[string]any{"s": subjects[j], "k": keys[j], "h": hex.EncodeToString(r.hash), "st": r.status, "r": nil}
+				if r.body != nil {
+					l["r"] = base64.StdEncoding.EncodeToString(r.body)
+				}
+				loaded = append(loaded, l)
+			}
+		}
+		out, _ := json.Marshal(loaded)
+		return scanner{json: string(out)}
 	case strings.HasPrefix(sql, "INSERT"):
 		if _, ok := f.rows[id(args)]; ok {
 			return scanner{err: pgidem.ErrNoRows}
@@ -63,6 +111,17 @@ func (f *fakeDB) Exec(_ context.Context, sql string, args ...any) (int64, error)
 	case strings.HasPrefix(sql, "RELEASE SAVEPOINT"):
 		f.savepoint = nil
 		return 0, nil
+	case strings.HasPrefix(sql, "UPDATE") && strings.Contains(sql, "unnest"): // SaveMany
+		subjects, keys := parseArray(args[0].(string)), parseArray(args[1].(string))
+		statuses, bodies := parseArray(args[2].(string)), parseArray(args[3].(string))
+		for j := range subjects {
+			r := f.rows[subjects[j]+"\x00"+keys[j]]
+			n, _ := strconv.Atoi(statuses[j])
+			status := int32(n)
+			r.status = &status
+			r.body, _ = base64.StdEncoding.DecodeString(bodies[j])
+		}
+		return int64(len(subjects)), nil
 	case !strings.HasPrefix(sql, "UPDATE"):
 		return 0, errors.New("unexpected exec")
 	}
@@ -73,13 +132,18 @@ func (f *fakeDB) Exec(_ context.Context, sql string, args ...any) (int64, error)
 }
 
 type scanner struct {
-	row *fakeRow
-	err error
+	row  *fakeRow
+	json string // result of a batch statement
+	err  error
 }
 
 func (s scanner) Scan(dest ...any) error {
 	if s.err != nil {
 		return s.err
+	}
+	if s.row == nil {
+		*dest[0].(*string) = s.json
+		return nil
 	}
 	*dest[0].(*[]byte) = s.row.hash
 	*dest[1].(**int32) = s.row.status

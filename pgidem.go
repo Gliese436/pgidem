@@ -2,10 +2,14 @@ package pgidem
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Gliese436/pgidem/internal/fingerprint"
@@ -268,18 +272,60 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 	if len(resps) != len(keys) {
 		return nil, fmt.Errorf("pgidem: operation returned %d responses for %d keys", len(resps), len(keys))
 	}
-	for _, i := range order {
-		resp := resps[i]
+	for i, resp := range resps {
 		if resp.Body == nil {
 			// A nil slice would be stored as NULL, which means "not completed".
 			resp.Body = []byte{}
 		}
-		if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(resp.Status), resp.Body, s.ttl.Milliseconds()); err != nil {
-			return nil, classify("save response", err)
-		}
 		results[i] = Result{Response: resp}
 	}
+	if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
+		return nil, err
+	}
 	return results, nil
+}
+
+// batched reports whether n keys are claimed and saved with one statement
+// each instead of one per key. Citus does not support the batch statements'
+// INSERT ... SELECT from unnest with ON CONFLICT on a distributed table in a
+// way that keeps the lock order, so distributed tables use one per key.
+func (s *Store) batched(n int) bool { return n > 1 && !s.distributed }
+
+// saveAll stores the responses of a completed operation.
+func (s *Store) saveAll(ctx context.Context, tx DB, keys []Key, order []int, results []Result) error {
+	if !s.batched(len(keys)) {
+		for _, i := range order {
+			r := results[i]
+			if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(r.Status), r.Body, s.ttl.Milliseconds()); err != nil {
+				return classify("save response", err)
+			}
+		}
+		return nil
+	}
+	subjects, values := keyArrays(keys, order)
+	statuses, bodies := make([]string, len(order)), make([]string, len(order))
+	for j, i := range order {
+		statuses[j] = strconv.Itoa(int(int32(results[i].Status)))
+		bodies[j] = base64.StdEncoding.EncodeToString(results[i].Body)
+	}
+	n, err := tx.Exec(ctx, s.stmt.SaveMany, subjects, values, store.TextArray(statuses), store.TextArray(bodies), s.ttl.Milliseconds())
+	if err != nil {
+		return classify("save responses", err)
+	}
+	if n != int64(len(keys)) {
+		return fmt.Errorf("pgidem: save responses: updated %d of %d keys", n, len(keys))
+	}
+	return nil
+}
+
+// keyArrays returns the subjects and values of keys in the given order, as
+// array literals.
+func keyArrays(keys []Key, order []int) (subjects, values string) {
+	ss, vs := make([]string, len(order)), make([]string, len(order))
+	for j, i := range order {
+		ss[j], vs[j] = keys[i].Subject, keys[i].Value
+	}
+	return store.TextArray(ss), store.TextArray(vs)
 }
 
 type row struct {
@@ -317,13 +363,100 @@ func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, ro
 		}()
 	}
 	for _, i := range order {
-		r := &rows[i]
-		r.want = fingerprint.Sum(s.secret, keys[i].Scope, keys[i].Request)
-		if err := s.claim(ctx, tx, keys[i], r); err != nil {
+		rows[i].want = fingerprint.Sum(s.secret, keys[i].Scope, keys[i].Request)
+	}
+	if s.batched(len(keys)) {
+		return s.claimMany(ctx, tx, keys, order, rows)
+	}
+	for _, i := range order {
+		if err := s.claim(ctx, tx, keys[i], &rows[i]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// claimMany is claim for several keys, with one statement to claim them and
+// one to read those another request holds.
+func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, rows []row) error {
+	id := func(subject, value string) string { return subject + "\x00" + value }
+	pending := order
+	// Two attempts, as in claim. A key retried in the second attempt is
+	// locked after keys that sort later; the rare deadlock this allows is
+	// detected by the server and reported as ErrRetry.
+	for range 2 {
+		subjects, values := keyArrays(keys, pending)
+		hashes := make([]string, len(pending))
+		for j, i := range pending {
+			hashes[j] = hex.EncodeToString(rows[i].want)
+		}
+		var out string
+		if err := tx.QueryRow(ctx, s.stmt.ClaimMany, subjects, values, store.TextArray(hashes), s.ttl.Milliseconds()).Scan(&out); err != nil {
+			return classify("claim keys", err)
+		}
+		var claimed [][2]string
+		if err := json.Unmarshal([]byte(out), &claimed); err != nil {
+			return fmt.Errorf("pgidem: claim keys: %w", err)
+		}
+		mine := make(map[string]bool, len(claimed))
+		for _, c := range claimed {
+			mine[id(c[0], c[1])] = true
+		}
+		var held []int
+		for _, i := range pending {
+			if mine[id(keys[i].Subject, keys[i].Value)] {
+				rows[i].stored = rows[i].want
+			} else {
+				held = append(held, i)
+			}
+		}
+		if len(held) == 0 {
+			return nil
+		}
+
+		// The claim statement waited for the locks of unexpired keys; a new
+		// statement sees their committed rows.
+		subjects, values = keyArrays(keys, held)
+		if err := tx.QueryRow(ctx, s.stmt.LoadMany, subjects, values).Scan(&out); err != nil {
+			return classify("load keys", err)
+		}
+		var loaded []struct {
+			S, K, H string
+			St      *int32
+			R       *string
+		}
+		if err := json.Unmarshal([]byte(out), &loaded); err != nil {
+			return fmt.Errorf("pgidem: load keys: %w", err)
+		}
+		found := make(map[string]int, len(loaded))
+		for j, l := range loaded {
+			found[id(l.S, l.K)] = j
+		}
+		pending = nil
+		for _, i := range held {
+			j, ok := found[id(keys[i].Subject, keys[i].Value)]
+			if !ok {
+				pending = append(pending, i) // removed by Cleanup in between
+				continue
+			}
+			l, r := loaded[j], &rows[i]
+			var err error
+			if r.stored, err = hex.DecodeString(l.H); err != nil {
+				return fmt.Errorf("pgidem: load keys: %w", err)
+			}
+			r.status = l.St
+			if l.R != nil {
+				// encode(..., 'base64') wraps lines every 76 characters.
+				if r.body, err = base64.StdEncoding.DecodeString(strings.ReplaceAll(*l.R, "\n", "")); err != nil {
+					return fmt.Errorf("pgidem: load keys: %w", err)
+				}
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+	}
+	return classify("claim keys", ErrNoRows)
 }
 
 // claim inserts or takes over the key, or reads it if another request holds it.

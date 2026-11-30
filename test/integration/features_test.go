@@ -4,7 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -340,5 +344,100 @@ func TestDoManyOppositeOrderNoDeadlock(t *testing.T) {
 	res, err := <-second, <-secondErr
 	if err != nil || !res[0].Replayed || string(res[0].Body) != "B" || string(res[1].Body) != "A" {
 		t.Fatalf("second: %+v %v", res, err)
+	}
+}
+
+// #16: the batch statements round-trip subjects, statuses and bodies that
+// need escaping or line wrapping, through both adapters.
+func TestDoManyBatchEncoding(t *testing.T) {
+	db, ctx := pgtest.New(t), context.Background()
+	s := newStore(t, db, time.Hour)
+	subjects := []string{`quote"d`, `back\slash`, "{brace,comma}", "NULL", "공백 있는 주체"}
+	long := strings.Repeat("0123456789", 50) // base64 longer than one 76-char line
+	keys := make([]pgidem.Key, len(subjects))
+	want := make([]pgidem.Response, len(keys))
+	for i := range keys {
+		keys[i] = pgidem.Key{Subject: subjects[i], Value: "k\\" + strconv.Itoa(i)}
+		want[i] = pgidem.Response{Status: 200 + i, Body: []byte(subjects[i] + long)}
+	}
+	want[0].Body = nil // stored as empty, not NULL
+
+	run := func(tx pgidem.DB) ([]pgidem.Result, error) {
+		return s.DoMany(ctx, tx, keys, func(context.Context) ([]pgidem.Response, error) { return want, nil })
+	}
+	ptx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(pgxidem.Wrap(ptx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ptx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sqlDB, err := sql.Open("pgx", db.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	stx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stx.Rollback() //nolint:errcheck // test cleanup
+	got, err := run(sqlidem.Wrap(stx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range got {
+		if !r.Replayed || r.Status != want[i].Status || string(r.Body) != string(want[i].Body) || r.Body == nil {
+			t.Errorf("key %d (%q): got %+v, want replay of %+v", i, keys[i].Subject, r, want[i])
+		}
+	}
+}
+
+// #16: concurrent batches over the same keys in different orders never
+// deadlock: one runs, the rest wait and replay.
+func TestDoManyShuffledStorm(t *testing.T) {
+	db, ctx := pgtest.New(t), context.Background()
+	s := newStore(t, db, time.Hour)
+	base := make([]pgidem.Key, 20)
+	for i := range base {
+		base[i] = pgidem.Key{Subject: "s" + strconv.Itoa(i%3), Value: "k" + strconv.Itoa(i)}
+	}
+	var runs atomic.Int32
+	var wg sync.WaitGroup
+	errs := make([]error, 10)
+	for g := range errs {
+		keys := append([]pgidem.Key(nil), base...)
+		rand.New(rand.NewPCG(uint64(g), 1)).Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bodies := make([]string, len(keys))
+			for i, k := range keys {
+				bodies[i] = k.Value
+			}
+			var res []pgidem.Result
+			res, errs[g] = doMany(ctx, db, s, keys, bodies, func() {
+				runs.Add(1)
+				time.Sleep(20 * time.Millisecond)
+			})
+			for i, r := range res {
+				if string(r.Body) != keys[i].Value {
+					errs[g] = fmt.Errorf("key %s got body %q", keys[i].Value, r.Body)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for g, err := range errs {
+		if err != nil {
+			t.Fatalf("batch %d: %v", g, err)
+		}
+	}
+	if n := runs.Load(); n != 1 {
+		t.Fatalf("operation ran %d times, want 1", n)
 	}
 }
