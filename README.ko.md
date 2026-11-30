@@ -15,7 +15,7 @@ PostgreSQL 트랜잭션 안에서 API 요청의 중복 실행을 막고 첫 응�
 go get github.com/Gliese436/pgidem
 ```
 
-Go 1.23 이상, PostgreSQL 14 이상이 필요합니다.
+Go 1.25 이상, PostgreSQL 15 이상이 필요합니다.
 
 ## 사용법
 
@@ -132,7 +132,7 @@ Go 프로세스 안에서 중복 요청을 합치는 방식(singleflight)은 도
 ## 테스트
 
 ```sh
-docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
+docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:18-alpine
 PGIDEM_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 ```
 
