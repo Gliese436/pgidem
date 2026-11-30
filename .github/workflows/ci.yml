@@ -73,26 +73,16 @@ jobs:
 
   citus:
     runs-on: ubuntu-latest
-    services:
-      citus:
-        image: citusdata/citus:13
-        env:
-          POSTGRES_PASSWORD: pgidem
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
     env:
       # Only the Citus subtests run in this job; the PostgreSQL ones skip
       # without their URL.
-      PGIDEM_TEST_CITUS_URL: postgres://postgres:pgidem@localhost:5432/postgres?sslmode=disable
+      PGIDEM_TEST_CITUS_URL: postgres://postgres@127.0.0.1:55433/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version: stable
+      - name: Start a Citus cluster (coordinator with shards + 2 workers)
+        run: scripts/citus-cluster.sh up
       - name: go test -race (Citus)
         run: go test -race -count=1 ./test/integration/

@@ -104,6 +104,39 @@ func testInProgressLeavesTransactionUsable(t *testing.T, db *pgtest.DB) {
 	}
 }
 
+// LockTimeout also applies when the transaction already has a connection to
+// the worker that holds the key, as it does on Citus after earlier writes to
+// the same shard.
+func TestLockTimeoutAfterEarlierWrite(t *testing.T) { eachDB(t, testLockTimeoutAfterEarlierWrite) }
+
+func testLockTimeoutAfterEarlierWrite(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
+	failFast, err := pgidem.New(pgidem.Config{Table: db.Table, Distributed: db.Distributed, Secret: []byte("integration-secret"), LockTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hot := pgidem.Key{Subject: "user-1", Value: "hot"}
+	release := holdKey(t, db, newStore(t, db, time.Hour), hot)
+	defer release()
+
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // test cleanup
+	// Same subject, so the same shard: this opens the worker connection first.
+	if _, err := failFast.Do(ctx, pgxidem.Wrap(tx), pgidem.Key{Subject: "user-1", Value: "cold"}, func(context.Context) (pgidem.Response, error) {
+		return ok(201, ""), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failFast.Do(ctx, pgxidem.Wrap(tx), hot, func(context.Context) (pgidem.Response, error) {
+		return ok(500, "dup"), nil
+	}); !errors.Is(err, pgidem.ErrInProgress) {
+		t.Fatalf("got %v, want ErrInProgress", err)
+	}
+}
+
 // LockTimeout must not leak into the rest of the caller's transaction.
 func TestLockTimeoutIsRestored(t *testing.T) { eachDB(t, testLockTimeoutIsRestored) }
 

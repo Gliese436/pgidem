@@ -230,10 +230,16 @@ found while adding support (#10, #14):
   with a transaction-local `lock_timeout`.
 - Batched claims are not used, so that locks are still taken one key at a
   time in sorted order across shards.
+- The claim waits on the worker that holds the shard, so `lock_timeout` must
+  reach that worker. Citus forwards `SET LOCAL` to the workers of the
+  transaction when `citus.propagate_set_commands` is `'local'`, but never a
+  `set_config` call. With `Config.Distributed`, `LockTimeout` is therefore
+  applied with `SET LOCAL` and that setting, both restored after the claim.
 
 The integration tests run on a regular table and on a Citus distributed table
-(#15). They have run on Citus 13 with a single node. A multi-node cluster,
-where shards run on worker connections, has not been tested.
+(#15), in CI on Citus 13 with a coordinator that holds shards and two workers
+(`scripts/citus-cluster.sh`), so shards run both locally and on worker
+connections.
 
 ## Not supported
 
