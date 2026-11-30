@@ -11,6 +11,7 @@ import (
 	"github.com/Gliese436/pgidem"
 	"github.com/Gliese436/pgidem/internal/pgtest"
 	"github.com/Gliese436/pgidem/pgxidem"
+	"github.com/jackc/pgx/v5"
 )
 
 // #10: the same guarantees on a Citus distributed table.
@@ -100,8 +101,10 @@ func TestCitus(t *testing.T) {
 
 	t.Run("cleanup", func(t *testing.T) {
 		time.Sleep(ttl + 100*time.Millisecond)
-		n, err := s.Cleanup(ctx, pgxidem.Wrap(db.Pool), 1)
-		if err != nil || n == 0 {
+		if n, err := s.Cleanup(ctx, pgxidem.Wrap(db.Pool), 1); err != nil || n != 1 {
+			t.Fatalf("cleanup with limit 1 removed %d rows (%v)", n, err)
+		}
+		if n, err := s.Cleanup(ctx, pgxidem.Wrap(db.Pool), 100); err != nil || n == 0 {
 			t.Fatalf("cleanup removed %d rows (%v)", n, err)
 		}
 		var left int
@@ -109,4 +112,78 @@ func TestCitus(t *testing.T) {
 			t.Fatalf("rows left: %d (%v), want 0", left, err)
 		}
 	})
+}
+
+// #14: on a distributed table Cleanup honors limit, deletes the oldest keys
+// first, and keeps an expired key that a new request takes over while the
+// delete is running.
+func TestCitusCleanup(t *testing.T) {
+	db, ctx := pgtest.NewCitus(t), context.Background()
+	const ttl = 200 * time.Millisecond
+	newDistributed := func(ttl time.Duration) *pgidem.Store {
+		s, err := pgidem.New(pgidem.Config{Table: db.Table, TTL: ttl, Secret: []byte("citus"), Distributed: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	short, long := newDistributed(ttl), newDistributed(time.Hour)
+	for _, v := range []string{"k1", "k2", "k3", "taken"} {
+		if _, err := request(ctx, db, short, pgidem.Key{Subject: "s-" + v, Value: v}, ok(201, v), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(ttl + 100*time.Millisecond)
+
+	if n, err := short.Cleanup(ctx, pgxidem.Wrap(db.Pool), 2); err != nil || n != 2 {
+		t.Fatalf("first batch removed %d (%v), want 2", n, err)
+	}
+	var left []string
+	rows, _ := db.Pool.Query(ctx, "SELECT key FROM "+db.Table+" ORDER BY key")
+	left, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(left) != 2 || left[0] != "k3" || left[1] != "taken" {
+		t.Fatalf("after first batch: %v (%v), want the two newest keys", left, err)
+	}
+
+	// A new request takes over the expired key and holds it while Cleanup runs.
+	taken := pgidem.Key{Subject: "s-taken", Value: "taken"}
+	release := holdKey(t, db, long, taken)
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := short.Cleanup(ctx, pgxidem.Wrap(db.Pool), 100)
+		done <- result{n, err}
+	}()
+	db.WaitForLock(t)
+	release()
+	if r := <-done; r.err != nil || r.n != 1 {
+		t.Fatalf("second batch removed %d (%v), want only k3", r.n, r.err)
+	}
+	res, err := request(ctx, db, long, taken, ok(500, "must not run"), nil, nil)
+	if err != nil || !res.Replayed || string(res.Body) != "holder" {
+		t.Fatalf("taken-over key: %+v %v, want replay of the holder", res, err)
+	}
+
+	// The same wait, bounded by the caller's lock_timeout.
+	busy := pgidem.Key{Subject: "s-busy", Value: "busy"}
+	if _, err := request(ctx, db, short, busy, ok(201, "busy"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(ttl + 100*time.Millisecond)
+	release = holdKey(t, db, long, busy)
+	defer release()
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // aborted by the timeout
+	if _, err := tx.Exec(ctx, "SET LOCAL citus.propagate_set_commands = 'local'; SET LOCAL lock_timeout = '50ms'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := short.Cleanup(ctx, pgxidem.Wrap(tx), 100); !errors.Is(err, pgidem.ErrInProgress) {
+		t.Fatalf("cleanup under lock_timeout: %v, want ErrInProgress", err)
+	}
 }

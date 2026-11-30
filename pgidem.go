@@ -68,8 +68,8 @@ type Config struct {
 	// The setting applies only while keys are claimed and is restored after.
 	LockTimeout time.Duration
 	// Distributed marks the table as a Citus distributed table (see
-	// schema.DistributedSQL). Cleanup then deletes all expired keys in one
-	// statement, because Citus does not support its row-locking subquery.
+	// schema.DistributedSQL). Cleanup then uses a statement Citus supports;
+	// see Cleanup for how it differs.
 	Distributed bool
 }
 
@@ -334,9 +334,15 @@ func (s *Store) claim(ctx context.Context, tx DB, key Key, r *row) error {
 // Cleanup deletes expired keys and returns how many were removed. Run it
 // periodically; db does not need to be a transaction.
 //
-// On a regular table it deletes at most limit keys and skips rows locked by
-// in-flight requests. On a distributed table (Config.Distributed) it deletes
-// every expired key and ignores limit.
+// It deletes at most limit keys, oldest first, so a backlog is worked off in
+// batches instead of in one long transaction. Keys taken over by a new
+// request are never deleted. On a regular table, rows locked by in-flight
+// requests are skipped. On a distributed table (Config.Distributed) Citus
+// cannot skip locked rows, so Cleanup waits for a request that takes over an
+// expired key in the meantime. To bound that wait, pass a transaction with a
+// short lock_timeout; Cleanup then returns ErrInProgress and the next run
+// picks up where this one stopped. On a multi-node cluster, also SET LOCAL
+// citus.propagate_set_commands = 'local' so the timeout reaches the workers.
 func (s *Store) Cleanup(ctx context.Context, db DB, limit int) (int64, error) {
 	if limit < 1 {
 		return 0, errors.New("pgidem: cleanup limit must be positive")
@@ -344,7 +350,7 @@ func (s *Store) Cleanup(ctx context.Context, db DB, limit int) (int64, error) {
 	var n int64
 	var err error
 	if s.distributed {
-		n, err = db.Exec(ctx, s.stmt.CleanupAll)
+		n, err = db.Exec(ctx, s.stmt.CleanupDistributed, limit)
 	} else {
 		n, err = db.Exec(ctx, s.stmt.Cleanup, limit)
 	}

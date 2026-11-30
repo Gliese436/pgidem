@@ -117,7 +117,7 @@ on the old secret reject fingerprints made with the new one.
 | Read replicas | `Do` must run on the primary. On a replica or a `READ ONLY` transaction it returns `ErrNotPrimary`; `Check` reports it at startup. |
 | `READ COMMITTED` (default) | Supported. |
 | `REPEATABLE READ`, `SERIALIZABLE` | Safe, but a waiting duplicate gets `ErrRetry` instead of a replay. Retry in a new transaction. |
-| Citus | Supported with `schema.DistributedSQL` and `Config.Distributed`. The table is sharded by `subject`. `Cleanup` then deletes all expired keys in one statement and ignores `limit`. |
+| Citus | Supported with `schema.DistributedSQL` and `Config.Distributed`. The table is sharded by `subject`. `Cleanup` honors `limit` but cannot skip rows locked by in-flight requests, so it may wait for them; give it a transaction with a short `lock_timeout` (and `citus.propagate_set_commands = 'local'` on multi-node clusters) to bound the wait. |
 | Multi-master (BDR, pgEdge/Spock, bidirectional logical replication) | **Not supported.** Nodes do not share unique constraints in real time, so two nodes can accept the same key and both run the request. If you must, route every write for a subject to the same node. |
 
 ## Testing
