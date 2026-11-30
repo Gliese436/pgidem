@@ -30,7 +30,7 @@ ddl, _ := schema.SQL("pgidem_keys") // Citus라면 schema.DistributedSQL
 ```go
 store, err := pgidem.New(pgidem.Config{
 	Secret:      secret,               // 32바이트 이상 난수, 모든 인스턴스가 공유
-	LockTimeout: 2 * time.Second,      // 선택: 진행 중인 중복 요청을 기다리는 시간 상한
+	LockTimeout: 5 * time.Millisecond, // 선택: 진행 중인 중복 요청은 기다리지 않고 바로 실패
 })
 
 tx, _ := pool.Begin(ctx)
