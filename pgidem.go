@@ -126,9 +126,15 @@ func New(cfg Config) (*Store, error) {
 
 // Do runs fn at most once per key and stores its response in tx.
 //
-// The caller owns tx and must commit it after Do returns successfully, or roll
-// it back when Do or fn fails. A failed fn leaves nothing behind once the
-// transaction rolls back, so the client may retry.
+// The caller owns tx: commit it after Do returns successfully, and roll it
+// back when Do returns an error, including fn's own error.
+//
+// Do takes a savepoint before claiming the key. On any error it rolls back to
+// that savepoint, undoing the claim and everything fn wrote through tx, even
+// if fn left the transaction aborted. A transaction committed by mistake after
+// an error therefore holds neither the key nor half of fn's work, and the
+// client's retry runs fn again from the start. Work done in tx before Do is
+// kept. tx must be an open transaction: savepoints fail outside one.
 func (s *Store) Do(ctx context.Context, tx DB, key Key, fn func(ctx context.Context) (Response, error)) (Result, error) {
 	results, err := s.DoMany(ctx, tx, []Key{key}, func(ctx context.Context) ([]Response, error) {
 		resp, err := fn(ctx)
@@ -146,7 +152,8 @@ func (s *Store) Do(ctx context.Context, tx DB, key Key, fn func(ctx context.Cont
 //
 // fn runs at most once and must return one Response per key, in the order of
 // keys. Either every key replays or fn runs for all of them: keys that were
-// completed by different earlier calls are reported as ErrConflict.
+// completed by different earlier calls are reported as ErrConflict. On error,
+// DoMany undoes its work as Do does.
 func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
 	if len(keys) == 0 {
 		return nil, ErrInvalidKey
@@ -171,6 +178,30 @@ func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx conte
 		}
 	}
 
+	if _, err := tx.Exec(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return nil, classify("savepoint", err)
+	}
+	results, err := s.run(ctx, tx, keys, order, fn)
+	if err != nil {
+		// Best effort: this fails only when the connection or the
+		// transaction is already broken. A canceled ctx must not skip it.
+		ctx := context.WithoutCancel(ctx)
+		if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); rbErr == nil {
+			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint)
+		}
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); err != nil {
+		return nil, classify("release savepoint", err)
+	}
+	return results, nil
+}
+
+// savepoint is taken by DoMany before claiming keys and rolled back on error.
+const savepoint = "pgidem_do"
+
+// run claims the keys, then replays them or runs fn and saves its responses.
+func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
 	rows := make([]row, len(keys))
 	if err := s.claimAll(ctx, tx, keys, order, rows); err != nil {
 		return nil, err
@@ -232,7 +263,8 @@ func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, ro
 			return classify("set lock_timeout", err)
 		}
 		defer func() {
-			// Best effort: if a claim failed, the transaction is aborted anyway.
+			// Best effort: if a claim failed, the transaction is aborted and
+			// DoMany's rollback to its savepoint restores the setting.
 			_, _ = tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, prev)
 		}()
 	}

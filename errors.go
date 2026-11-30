@@ -17,8 +17,8 @@ var (
 	ErrInvalidKey = errors.New("pgidem: invalid idempotency key")
 
 	// ErrInProgress is returned when another request holds the key for longer
-	// than Config.LockTimeout. The transaction is aborted and must be rolled
-	// back. HTTP APIs usually map it to 409 Conflict with Retry-After.
+	// than Config.LockTimeout. Roll back the transaction, as after any error
+	// from Do. HTTP APIs usually map it to 409 Conflict with Retry-After.
 	ErrInProgress = errors.New("pgidem: request with this key is still in progress")
 
 	// ErrRetry is returned on a serialization failure or a deadlock. Nothing

@@ -70,6 +70,8 @@ whose columns or `(subject, key)` unique index differ from `schema.SQL`
 
 - **At most once per key.** The key, the response and the work commit or roll
   back together. A failed request leaves no trace, so a retry runs it again.
+  `Do` rolls back to a savepoint of its own on any error, so even committing
+  by mistake after a failure stores neither the key nor half of the work.
 - **Concurrent duplicates wait, then replay.** A second request with the same
   key waits on the first one's row lock, then replays its response, or runs
   itself if the first rolled back.
@@ -89,7 +91,9 @@ whose columns or `(subject, key)` unique index differ from `schema.SQL`
 | `ErrNotPrimary` | The database does not accept writes | 503 |
 
 Driver errors stay reachable with `errors.As`. After any error from `Do`,
-roll back the transaction.
+including your operation's own error, roll back the transaction. `Do` has
+already undone its own part by then, so an accidental commit is harmless, but
+it would still commit whatever you wrote in the transaction before `Do`.
 
 ## Supported configurations
 

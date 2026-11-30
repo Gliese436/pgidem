@@ -77,6 +77,27 @@ func TestCitus(t *testing.T) {
 		}
 	})
 
+	t.Run("commit after failure", func(t *testing.T) {
+		key := pgidem.Key{Subject: "user-3", Value: "failed"}
+		tx, err := db.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+		if _, err := s.Do(ctx, pgxidem.Wrap(tx), key, func(context.Context) (pgidem.Response, error) {
+			return pgidem.Response{}, errBoom
+		}); !errors.Is(err, errBoom) {
+			t.Fatalf("got %v, want errBoom", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM "+db.Table+" WHERE subject = 'user-3'").Scan(&n); err != nil || n != 0 {
+			t.Fatalf("rows for failed key: %d (%v), want 0", n, err)
+		}
+	})
+
 	t.Run("cleanup", func(t *testing.T) {
 		time.Sleep(ttl + 100*time.Millisecond)
 		n, err := s.Cleanup(ctx, pgxidem.Wrap(db.Pool), 1)
