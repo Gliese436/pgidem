@@ -69,6 +69,8 @@ type Config struct {
 	// the same key. When it expires, Do returns ErrInProgress. Zero keeps the
 	// transaction's own lock_timeout setting. A small value such as 1ms makes
 	// duplicates fail fast instead of holding a connection while they wait.
+	// A value close to the operation's duration does not protect the pool:
+	// duplicates still hold their connections for most of that time.
 	// The setting applies only while keys are claimed and is restored after.
 	LockTimeout time.Duration
 	// MaxKeys is the most keys one DoMany call accepts; more is ErrInvalidKey.

@@ -95,6 +95,29 @@ including your operation's own error, roll back the transaction. `Do` has
 already undone its own part by then, so an accidental commit is harmless, but
 it would still commit whatever you wrote in the transaction before `Do`.
 
+## Duplicate storms and the connection pool
+
+A waiting duplicate holds its transaction, and so a pooled connection, until
+the first request finishes. When more duplicates arrive than the pool has
+spare connections, requests for *other* keys wait for the pool too.
+Measured on a pool of 10 with one request holding its key for 300 ms
+(`BenchmarkDuplicateStorm`, local PostgreSQL 17):
+
+| `LockTimeout` | 5 duplicates | 20 duplicates | 50 duplicates |
+|---|---|---|---|
+| 0 (wait) | 14 ms | 282 ms | 305 ms |
+| 100 ms | 23 ms | 200 ms | 302 ms |
+| 1 ms | 9 ms | 12 ms | 30 ms |
+
+p95 latency of 20 requests for other keys started during the storm.
+
+If clients may retry a slow request in bursts, set `LockTimeout` to a few
+milliseconds and answer `ErrInProgress` with 409 and `Retry-After`; the retry
+then replays the stored response. Without it, keep the pool larger than the
+number of duplicates you expect at once. Coalescing duplicates inside the Go
+process would not help: the caller already holds a connection when it calls
+`Do`.
+
 ## Rotating the secret
 
 The request fingerprint is an HMAC keyed by `Config.Secret`, so changing the
