@@ -32,6 +32,5 @@ and run on a regular table and on a Citus distributed table (see
 ## Not covered by tests
 
 - **Multi-master replication**: not supported (see [design](design.md#not-supported)).
-- **A multi-node Citus cluster**: the Citus tests run on a single node.
 - **Side effects outside the database**, such as calls to an external API
   inside the operation: pgidem cannot undo them on rollback.

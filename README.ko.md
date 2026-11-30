@@ -103,7 +103,7 @@ if err := tx.Commit(ctx); err != nil {
 | 읽기 복제본 | `Do`는 primary에서 실행해야 합니다. 복제본이나 `READ ONLY` 트랜잭션에서는 `ErrNotPrimary`를 돌려주고, `Check`로 시작 시점에 확인할 수 있습니다. |
 | `READ COMMITTED` (기본값) | 지원합니다. |
 | `REPEATABLE READ`, `SERIALIZABLE` | 안전하지만, 기다리던 중복 요청은 재생 대신 `ErrRetry`를 받습니다. 새 트랜잭션으로 재시도하세요. |
-| Citus | `schema.DistributedSQL`과 `Config.Distributed`로 지원합니다. Citus 13 단일 노드에서 테스트했습니다. 테이블은 `subject`로 분산됩니다. `Cleanup`은 `limit`을 지키지만, 진행 중인 요청이 잠근 행을 건너뛰지 못해 그 요청을 기다릴 수 있습니다. 대기 시간을 제한하려면 짧은 `lock_timeout`을 건 트랜잭션으로 호출하세요. 멀티 노드 클러스터라면 `citus.propagate_set_commands = 'local'`도 함께 겁니다. |
+| Citus | `schema.DistributedSQL`과 `Config.Distributed`로 지원합니다. Citus 13 코디네이터 1개와 워커 2개로 테스트했습니다. 테이블은 `subject`로 분산됩니다. `Cleanup`은 `limit`을 지키지만, 진행 중인 요청이 잠근 행을 건너뛰지 못해 그 요청을 기다릴 수 있습니다. 대기 시간을 제한하려면 짧은 `lock_timeout`을 건 트랜잭션으로 호출하세요. 멀티 노드 클러스터라면 `citus.propagate_set_commands = 'local'`도 함께 겁니다. |
 | 멀티 마스터 (BDR, pgEdge/Spock, 양방향 논리 복제) | **지원하지 않습니다.** 노드끼리 유니크 제약을 실시간으로 공유하지 않아서, 두 노드가 같은 키를 받으면 둘 다 실행할 수 있습니다. 꼭 써야 한다면 같은 `subject`의 쓰기를 항상 같은 노드로 보내세요. |
 
 ## 문서
@@ -118,4 +118,10 @@ docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 post
 PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
 ```
 
-`citusdata/citus` 컨테이너를 띄우고 `PGIDEM_TEST_CITUS_URL`을 지정하면 통합 테스트가 Citus에서도 실행됩니다. 각 테스트는 `postgres`와 `citus` 하위 테스트로 나뉩니다.
+Citus에서도 통합 테스트를 돌리려면 클러스터를 띄우고, 스크립트가 출력한 URL을 `PGIDEM_TEST_CITUS_URL`에 지정합니다. 각 테스트는 `postgres`와 `citus` 하위 테스트로 나뉩니다.
+
+```sh
+scripts/citus-cluster.sh up      # Docker로 코디네이터 + 워커 2개
+PGIDEM_TEST_CITUS_URL='postgres://postgres@127.0.0.1:55433/postgres?sslmode=disable' go test ./...
+scripts/citus-cluster.sh down
+```

@@ -351,16 +351,13 @@ func (s *Store) matches(key Key, r row) bool {
 // claimAll claims keys in the given order, applying LockTimeout around it.
 func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, rows []row) error {
 	if s.lockTimeout != "" {
-		var prev, set string
-		if err := tx.QueryRow(ctx, `SELECT current_setting('lock_timeout'), set_config('lock_timeout', $1, true)`,
-			s.lockTimeout).Scan(&prev, &set); err != nil {
-			return classify("set lock_timeout", err)
+		restore, err := s.setLockTimeout(ctx, tx)
+		if err != nil {
+			return err
 		}
-		defer func() {
-			// Best effort: if a claim failed, the transaction is aborted and
-			// DoMany's rollback to its savepoint restores the setting.
-			_, _ = tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, prev)
-		}()
+		// Best effort: if a claim failed, the transaction is aborted and
+		// DoMany's rollback to its savepoint restores the settings.
+		defer restore()
 	}
 	for _, i := range order {
 		rows[i].want = fingerprint.Sum(s.secret, keys[i].Scope, keys[i].Request)
@@ -375,6 +372,44 @@ func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, ro
 	}
 	return nil
 }
+
+// setLockTimeout applies LockTimeout to the transaction and returns a function
+// that restores the caller's setting.
+func (s *Store) setLockTimeout(ctx context.Context, tx DB) (restore func(), err error) {
+	if !s.distributed {
+		var prev, set string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('lock_timeout'), set_config('lock_timeout', $1, true)`,
+			s.lockTimeout).Scan(&prev, &set); err != nil {
+			return nil, classify("set lock_timeout", err)
+		}
+		return func() { _, _ = tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, prev) }, nil
+	}
+
+	// On a multi-node Citus cluster the claim waits on a worker. Citus
+	// forwards SET LOCAL commands to the workers in the transaction when
+	// citus.propagate_set_commands is 'local', but never set_config calls.
+	var prev, prevPropagate string
+	if err := tx.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('citus.propagate_set_commands')`).
+		Scan(&prev, &prevPropagate); err != nil {
+		return nil, classify("set lock_timeout", err)
+	}
+	for _, stmt := range []string{
+		`SET LOCAL citus.propagate_set_commands = 'local'`,
+		`SET LOCAL lock_timeout = ` + quoteLiteral(s.lockTimeout),
+	} {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return nil, classify("set lock_timeout", err)
+		}
+	}
+	return func() {
+		_, _ = tx.Exec(ctx, `SET LOCAL lock_timeout = `+quoteLiteral(prev))
+		_, _ = tx.Exec(ctx, `SET LOCAL citus.propagate_set_commands = `+quoteLiteral(prevPropagate))
+	}, nil
+}
+
+// quoteLiteral quotes s as an SQL string literal, for SET, which takes no
+// parameters.
+func quoteLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // claimMany is claim for several keys, with one statement to claim them and
 // one to read those another request holds.

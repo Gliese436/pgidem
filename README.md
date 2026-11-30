@@ -117,7 +117,7 @@ on the old secret reject fingerprints made with the new one.
 | Read replicas | `Do` must run on the primary. On a replica or a `READ ONLY` transaction it returns `ErrNotPrimary`; `Check` reports it at startup. |
 | `READ COMMITTED` (default) | Supported. |
 | `REPEATABLE READ`, `SERIALIZABLE` | Safe, but a waiting duplicate gets `ErrRetry` instead of a replay. Retry in a new transaction. |
-| Citus | Supported with `schema.DistributedSQL` and `Config.Distributed`, tested with Citus 13 on a single node. The table is sharded by `subject`. `Cleanup` honors `limit` but cannot skip rows locked by in-flight requests, so it may wait for them; give it a transaction with a short `lock_timeout` (and `citus.propagate_set_commands = 'local'` on multi-node clusters) to bound the wait. |
+| Citus | Supported with `schema.DistributedSQL` and `Config.Distributed`, tested with Citus 13 on a coordinator and two workers. The table is sharded by `subject`. `Cleanup` honors `limit` but cannot skip rows locked by in-flight requests, so it may wait for them; give it a transaction with a short `lock_timeout` (and `citus.propagate_set_commands = 'local'` on multi-node clusters) to bound the wait. |
 | Multi-master (BDR, pgEdge/Spock, bidirectional logical replication) | **Not supported.** Nodes do not share unique constraints in real time, so two nodes can accept the same key and both run the request. If you must, route every write for a subject to the same node. |
 
 ## Documentation
@@ -134,6 +134,12 @@ docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 post
 PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
 ```
 
-Set `PGIDEM_TEST_CITUS_URL` to run the integration tests against a
-`citusdata/citus` container as well; each test then runs as a `postgres` and a
-`citus` subtest.
+To run the integration tests on Citus as well, start a cluster and set
+`PGIDEM_TEST_CITUS_URL` to the URL it prints; each test then runs as a
+`postgres` and a `citus` subtest:
+
+```sh
+scripts/citus-cluster.sh up      # coordinator + 2 workers in Docker
+PGIDEM_TEST_CITUS_URL='postgres://postgres@127.0.0.1:55433/postgres?sslmode=disable' go test ./...
+scripts/citus-cluster.sh down
+```

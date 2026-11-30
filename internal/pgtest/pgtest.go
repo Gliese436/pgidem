@@ -7,7 +7,9 @@
 //	PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
 //
 // Citus tests are skipped unless PGIDEM_TEST_CITUS_URL points to a database
-// with the citus extension available (citusdata/citus works as a single node).
+// with the citus extension available. scripts/citus-cluster.sh starts a
+// coordinator and two workers, as CI does; a single citusdata/citus
+// container also works but runs every shard on the node the tests talk to.
 package pgtest
 
 import (
@@ -102,11 +104,17 @@ func create(t testing.TB, env string, ddlFor func(string) (string, error), setup
 // behind another before letting the first one finish.
 func (d *DB) WaitForLock(t testing.TB) {
 	t.Helper()
+	// On Citus the waiting backend can be on a worker, where only the
+	// cluster-wide view sees it.
+	view := "pg_stat_activity"
+	if d.Distributed {
+		view = "citus_stat_activity"
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		var waiting bool
 		err := d.Pool.QueryRow(context.Background(), `SELECT EXISTS (
-			SELECT FROM pg_stat_activity
+			SELECT FROM `+view+`
 			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
 		if err != nil {
 			t.Fatalf("pgtest: pg_stat_activity: %v", err)
