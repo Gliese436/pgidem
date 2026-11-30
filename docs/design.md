@@ -64,8 +64,9 @@ missing `(subject, key)` unique index would silently let duplicates run.
 8. **Run the operation**, then **save** its responses.
 9. **`RELEASE SAVEPOINT`.**
 
-On any error from step 3 on, `Do` rolls back to the savepoint and releases it
-before returning (#17). That undoes the claim and everything the operation
+On any error from step 3 on, and when the operation panics, `Do` rolls back
+to the savepoint and releases it before returning or letting the panic
+continue (#17). That undoes the claim and everything the operation
 wrote, even when the operation left the transaction aborted. A caller that
 commits by mistake after an error therefore cannot store a half-done
 operation. The rollback also restores `lock_timeout`, and it releases the

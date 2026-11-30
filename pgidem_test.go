@@ -303,6 +303,24 @@ func TestDoFailureUndoesClaim(t *testing.T) {
 	}
 }
 
+// A panicking operation is undone like a failed one, then the panic goes on.
+func TestDoPanicUndoesClaim(t *testing.T) {
+	s, db, ctx := newStore(t), newFakeDB(), context.Background()
+	func() {
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Fatalf("recovered %v, want the operation's panic", r)
+			}
+		}()
+		_, _ = s.Do(ctx, db, pgidem.Key{Subject: "u1", Value: "k1"}, func(context.Context) (pgidem.Response, error) {
+			panic("boom")
+		})
+	}()
+	if len(db.rows) != 0 || db.savepoint != nil {
+		t.Fatalf("rows after panic: %v, savepoint %v; want none", db.rows, db.savepoint)
+	}
+}
+
 func TestDoInvalidKey(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	for _, key := range []pgidem.Key{

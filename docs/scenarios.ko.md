@@ -14,7 +14,7 @@
 | 3 | 첫 요청이 느린 동안 재시도가 도착함 | 재시도는 기다렸다가 재생합니다. `LockTimeout`을 두면 기다리지 않고 `ErrInProgress`로 바로 끝나고, 호출자의 트랜잭션과 `lock_timeout`은 그대로 남습니다. | `TestLockTimeoutReturnsInProgress`, `TestInProgressLeavesTransactionUsable`, `TestLockTimeoutIsRestored` |
 | 4 | 로드밸런서나 게이트웨이가 재시도를 다른 서버로 보냄 | 2, 3과 같습니다. 보장은 프로세스가 아니라 데이터베이스에서 나옵니다. 테스트는 서로 다른 커넥션을 쓰는데, 데이터베이스 입장에서는 다른 서버와 같습니다. | `TestConcurrentStormRunsOnce` |
 | 5 | 커밋 전에 서버가 죽거나 연결이 끊김 | PostgreSQL이 트랜잭션을 롤백하면서 키도 함께 사라집니다. 기다리던 재시도가 작업을 실행합니다. | `TestConcurrentDuplicateRunsAfterRollback` (장애 대신 롤백으로 재현) |
-| 6 | 작업이 실패했는데 호출자가 실수로 커밋함 | 키도 작업의 일부 쓰기도 남지 않습니다. 작업이 트랜잭션을 중단시킨 경우도 같습니다. 재시도는 처음부터 다시 실행합니다. | `TestCommitAfterFailureStoresNothing`, `TestDoFailureUndoesClaim` (*단위*) |
+| 6 | 작업이 실패하거나 패닉을 냈는데 호출자가 실수로 커밋함 | 키도 작업의 일부 쓰기도 남지 않습니다. 작업이 트랜잭션을 중단시킨 경우도 같습니다. 패닉은 호출자에게 그대로 전달됩니다. 재시도는 처음부터 다시 실행합니다. | `TestCommitAfterFailureStoresNothing`, `TestCommitAfterPanicStoresNothing`, `TestDoFailureUndoesClaim`, `TestDoPanicUndoesClaim` (*단위*) |
 | 7 | REPEATABLE READ나 SERIALIZABLE 트랜잭션에서 중복 요청이 옴 | 기다리던 중복 요청은 두 번 실행되지 않고 `ErrRetry`를 받습니다. 새 트랜잭션으로 재시도하면 재생합니다. | `TestRepeatableReadReturnsErrRetry`, `TestRepeatableReadDuplicateFailsSafely` |
 | 8 | 요청이 읽기 복제본으로 가거나 READ ONLY 트랜잭션에서 실행됨 | 두 어댑터 모두 `Do`가 `ErrNotPrimary`를 돌려줍니다. standby는 `Check`가 시작할 때 알려 줍니다. | `TestReadOnlyReturnsErrNotPrimary`, `TestCheck` |
 | 9 | 배치 요청을 다시 보내거나, 이전 배치와 일부만 겹치거나, 같은 키를 다른 순서로 담은 배치가 동시에 옴 | 배치는 한 번만 실행되고, 호출자가 준 순서대로 재생됩니다. 일부만 완료된 묶음은 `ErrConflict`입니다. 겹치는 배치끼리 교착이 생기지 않고, 너무 큰 배치는 거부합니다. | `TestDoManyRunsOnceAndReplays`, `TestDoManyRejectsBadGroups`, `TestDoManyOppositeOrderNoDeadlock`, `TestDoManyShuffledStorm`, `TestDoManyMaxKeys` (*단위*) |

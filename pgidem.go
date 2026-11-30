@@ -164,9 +164,10 @@ func New(cfg Config) (*Store, error) {
 // The caller owns tx: commit it after Do returns successfully, and roll it
 // back when Do returns an error, including fn's own error.
 //
-// Do takes a savepoint before claiming the key. On any error it rolls back to
-// that savepoint, undoing the claim and everything fn wrote through tx, even
-// if fn left the transaction aborted. A transaction committed by mistake after
+// Do takes a savepoint before claiming the key. On any error, or if fn
+// panics, it rolls back to that savepoint, undoing the claim and everything
+// fn wrote through tx, even if fn left the transaction aborted. A panic then
+// continues to the caller. A transaction committed by mistake after
 // an error therefore holds neither the key nor half of fn's work, and the
 // client's retry runs fn again from the start. Work done in tx before Do is
 // kept. tx must be an open transaction: savepoints fail outside one.
@@ -219,14 +220,26 @@ func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx conte
 	if _, err := tx.Exec(ctx, "SAVEPOINT "+savepoint); err != nil {
 		return nil, classify("savepoint", err)
 	}
-	results, err := s.run(ctx, tx, keys, order, fn)
-	if err != nil {
+	undo := func() {
 		// Best effort: this fails only when the connection or the
 		// transaction is already broken. A canceled ctx must not skip it.
 		ctx := context.WithoutCancel(ctx)
-		if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); rbErr == nil {
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); err == nil {
 			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint)
 		}
+	}
+	returned := false
+	defer func() {
+		if !returned {
+			// fn panicked. Undo as for an error, so that a caller who
+			// recovers and commits stores nothing, and let the panic go on.
+			undo()
+		}
+	}()
+	results, err := s.run(ctx, tx, keys, order, fn)
+	returned = true
+	if err != nil {
+		undo()
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); err != nil {

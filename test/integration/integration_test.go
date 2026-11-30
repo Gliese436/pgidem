@@ -278,6 +278,44 @@ func testCommitAfterFailureStoresNothing(t *testing.T, db *pgtest.DB) {
 	}
 }
 
+// A caller that recovers from a panicking operation and commits stores
+// neither the key nor the operation's writes.
+func TestCommitAfterPanicStoresNothing(t *testing.T) { eachDB(t, testCommitAfterPanicStoresNothing) }
+
+func testCommitAfterPanicStoresNothing(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
+	s := newStore(t, db, time.Hour)
+	side := db.Table + "_side"
+	if _, err := db.Pool.Exec(ctx, "CREATE TABLE "+side+" (note text)"); err != nil {
+		t.Fatal(err)
+	}
+	key := pgidem.Key{Subject: "user-1", Value: "panics"}
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = s.Do(ctx, pgxidem.Wrap(tx), key, func(ctx context.Context) (pgidem.Response, error) {
+			if _, err := tx.Exec(ctx, "INSERT INTO "+side+" VALUES ('partial')"); err != nil {
+				t.Error(err)
+			}
+			panic("boom")
+		})
+	}()
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var keys, notes int
+	if err := db.Pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM "+db.Table+"), (SELECT count(*) FROM "+side+")").Scan(&keys, &notes); err != nil || keys != 0 || notes != 0 {
+		t.Fatalf("after panic and commit: %d keys, %d side rows (%v); want none", keys, notes, err)
+	}
+	if res, err := request(ctx, db, s, key, ok(201, "retry"), nil, nil); err != nil || res.Replayed {
+		t.Fatalf("retry: %+v %v", res, err)
+	}
+}
+
 // Scenario 15: expired keys are treated as new and removed by Cleanup.
 func TestExpiryAndCleanup(t *testing.T) { eachDB(t, testExpiryAndCleanup) }
 
