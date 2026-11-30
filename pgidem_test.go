@@ -142,6 +142,63 @@ func TestDoConflict(t *testing.T) {
 	}
 }
 
+// #13: rotating Secret through AcceptedSecrets keeps stored keys replayable
+// in both directions of a rolling deploy.
+func TestSecretRotation(t *testing.T) {
+	ctx := context.Background()
+	oldSecret, newSecret := []byte("old-secret"), []byte("new-secret")
+	store := func(secret []byte, accepted ...[]byte) *pgidem.Store {
+		t.Helper()
+		s, err := pgidem.New(pgidem.Config{Secret: secret, AcceptedSecrets: accepted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	var (
+		before   = store(oldSecret)            // before the rotation
+		prepared = store(oldSecret, newSecret) // step 1
+		rotated  = store(newSecret, oldSecret) // step 2
+		after    = store(newSecret)            // step 3
+	)
+	key := func(v string) pgidem.Key {
+		return pgidem.Key{Subject: "u1", Value: v, Scope: "orders.create", Request: []byte("a")}
+	}
+	created := func(context.Context) (pgidem.Response, error) { return pgidem.Response{Status: 201}, nil }
+
+	for _, tc := range []struct {
+		name          string
+		writer, retry *pgidem.Store
+		want          error
+	}{
+		{"step 2 replays keys from before", before, rotated, nil},
+		{"step 1 replays keys from step 2", rotated, prepared, nil},
+		{"step 2 replays keys from step 1", prepared, rotated, nil},
+		{"without step 1 old instances conflict", rotated, before, pgidem.ErrConflict},
+		{"after step 3 old keys conflict", before, after, pgidem.ErrConflict},
+	} {
+		db := newFakeDB()
+		if _, err := tc.writer.Do(ctx, db, key("k"), created); err != nil {
+			t.Fatalf("%s: first: %v", tc.name, err)
+		}
+		res, err := tc.retry.Do(ctx, db, key("k"), created)
+		if !errors.Is(err, tc.want) || (err == nil && !res.Replayed) {
+			t.Errorf("%s: got %+v %v, want replay or %v", tc.name, res, err, tc.want)
+		}
+	}
+
+	// An accepted secret never hides a real conflict.
+	db := newFakeDB()
+	if _, err := before.Do(ctx, db, key("k"), created); err != nil {
+		t.Fatal(err)
+	}
+	changed := key("k")
+	changed.Request = []byte("b")
+	if _, err := rotated.Do(ctx, db, changed, created); !errors.Is(err, pgidem.ErrConflict) {
+		t.Fatalf("different request: %v, want ErrConflict", err)
+	}
+}
+
 func TestDoEmptyBodyIsCompleted(t *testing.T) {
 	s, db, ctx := newStore(t), newFakeDB(), context.Background()
 	key := pgidem.Key{Subject: "u1", Value: "k1"}
