@@ -89,6 +89,20 @@ once at startup.
 Driver errors stay reachable with `errors.As`. After any error from `Do`,
 roll back the transaction.
 
+## Rotating the secret
+
+The request fingerprint is an HMAC keyed by `Config.Secret`, so changing the
+secret would turn every retry of a stored key into `ErrConflict`. Rotate in
+three deploys with `Config.AcceptedSecrets`, whose fingerprints also match:
+
+1. `Secret: old, AcceptedSecrets: {new}` on every instance.
+2. `Secret: new, AcceptedSecrets: {old}`. While this rolls out, instances of
+   steps 1 and 2 accept each other's fingerprints.
+3. Once `TTL` has passed since step 2 finished, `Secret: new` alone.
+
+Skipping step 1 breaks retries during the rollout of step 2: instances still
+on the old secret reject fingerprints made with the new one.
+
 ## Supported configurations
 
 | Configuration | Support |

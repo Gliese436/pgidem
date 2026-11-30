@@ -80,6 +80,17 @@ if err := tx.Commit(ctx); err != nil {
 
 드라이버 오류는 `errors.As`로 그대로 꺼낼 수 있습니다. `Do`가 오류를 돌려주면 트랜잭션을 롤백하세요.
 
+## Secret 교체
+
+요청 지문은 `Config.Secret`을 키로 쓰는 HMAC이라서, Secret을 그냥 바꾸면 저장된 키의 재시도가 모두 `ErrConflict`가 됩니다.
+`Config.AcceptedSecrets`에 넣은 Secret으로 만든 지문도 일치로 보므로, 이를 이용해 세 번에 나눠 배포합니다.
+
+1. 모든 인스턴스에 `Secret: 옛 값, AcceptedSecrets: {새 값}`
+2. `Secret: 새 값, AcceptedSecrets: {옛 값}`. 배포 중에는 1단계와 2단계 인스턴스가 서로의 지문을 받아들입니다.
+3. 2단계가 끝나고 `TTL`이 지나면 `Secret: 새 값`만 남깁니다.
+
+1단계를 건너뛰면 2단계 배포 중에 문제가 생깁니다. 아직 옛 Secret만 아는 인스턴스가 새 Secret으로 만든 지문을 거부합니다.
+
 ## 지원 구성
 
 | 구성 | 지원 여부 |

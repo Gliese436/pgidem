@@ -50,6 +50,17 @@ type Config struct {
 	// bytes shared by every instance. Without it, anyone who can read the table
 	// can test guesses about the requests behind stored fingerprints.
 	Secret []byte
+	// AcceptedSecrets lists other secrets whose fingerprints still match.
+	// New fingerprints are always made with Secret. Use it to rotate Secret
+	// without turning retries of stored keys into ErrConflict:
+	//
+	//  1. Add the new secret here on every instance and deploy.
+	//  2. Make it Secret and move the old one here; deploy. Instances of
+	//     both deploys now accept each other's fingerprints.
+	//  3. Once TTL has passed since step 2 finished, remove the old secret.
+	//
+	// An empty entry accepts fingerprints made without a secret.
+	AcceptedSecrets [][]byte
 	// LockTimeout bounds how long a request waits for another request holding
 	// the same key. When it expires, Do returns ErrInProgress. Zero keeps the
 	// transaction's own lock_timeout setting. A small value such as 1ms makes
@@ -95,6 +106,7 @@ type Store struct {
 	stmt        store.Statements
 	ttl         time.Duration
 	secret      []byte
+	accepted    [][]byte
 	lockTimeout string // "" when Config.LockTimeout is zero
 	distributed bool
 }
@@ -118,6 +130,9 @@ func New(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...), distributed: cfg.Distributed}
+	for _, sec := range cfg.AcceptedSecrets {
+		s.accepted = append(s.accepted, append([]byte{}, sec...))
+	}
 	if cfg.LockTimeout > 0 {
 		s.lockTimeout = strconv.FormatInt(cfg.LockTimeout.Milliseconds(), 10) + "ms"
 	}
@@ -177,7 +192,7 @@ func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx conte
 	}
 	completed := 0
 	for i := range rows {
-		if !fingerprint.Equal(rows[i].want, rows[i].stored) {
+		if !s.matches(keys[i], rows[i]) {
 			return nil, ErrConflict
 		}
 		if rows[i].status != nil {
@@ -221,6 +236,20 @@ type row struct {
 	want, stored []byte
 	status       *int32
 	body         []byte
+}
+
+// matches reports whether the stored fingerprint was made from key's request
+// with Secret or one of AcceptedSecrets.
+func (s *Store) matches(key Key, r row) bool {
+	if fingerprint.Equal(r.want, r.stored) {
+		return true
+	}
+	for _, sec := range s.accepted {
+		if fingerprint.Equal(fingerprint.Sum(sec, key.Scope, key.Request), r.stored) {
+			return true
+		}
+	}
+	return false
 }
 
 // claimAll claims keys in the given order, applying LockTimeout around it.
