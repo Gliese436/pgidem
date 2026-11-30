@@ -32,7 +32,7 @@ Then wrap each write that must run at most once:
 ```go
 store, err := pgidem.New(pgidem.Config{
 	Secret:      secret,               // 32+ random bytes, shared by all instances
-	LockTimeout: 2 * time.Second,      // optional: bound waits on in-flight duplicates
+	LockTimeout: 5 * time.Millisecond, // optional: fail fast on in-flight duplicates
 })
 
 tx, _ := pool.Begin(ctx)

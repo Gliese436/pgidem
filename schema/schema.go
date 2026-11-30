@@ -11,6 +11,9 @@ import (
 	"github.com/Gliese436/pgidem/internal/store"
 )
 
+// initSQL is the DDL template. SQL replaces {{table}} with the quoted table
+// name and {{index}} with the quoted index name.
+//
 //go:embed 001_init.sql
 var initSQL string
 
