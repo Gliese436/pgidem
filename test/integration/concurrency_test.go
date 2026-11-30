@@ -18,8 +18,10 @@ import (
 
 // Many concurrent requests with one key: the operation runs exactly once and
 // every request sees the same response.
-func TestConcurrentStormRunsOnce(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestConcurrentStormRunsOnce(t *testing.T) { eachDB(t, testConcurrentStormRunsOnce) }
+
+func testConcurrentStormRunsOnce(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "storm", Scope: "orders.create", Request: []byte("a")}
 
@@ -70,7 +72,11 @@ func TestConcurrentStormRunsOnce(t *testing.T) {
 // Under REPEATABLE READ a waiting duplicate gets a serialization failure
 // instead of a replay. It must not run, and a retry must replay.
 func TestRepeatableReadDuplicateFailsSafely(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+	eachDB(t, testRepeatableReadDuplicateFailsSafely)
+}
+
+func testRepeatableReadDuplicateFailsSafely(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 

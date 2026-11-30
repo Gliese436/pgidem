@@ -33,6 +33,8 @@ type DB struct {
 	Pool  *pgxpool.Pool
 	URL   string
 	Table string // schema-qualified, ready for pgidem.Config.Table
+	// Distributed reports a Citus distributed table, for pgidem.Config.Distributed.
+	Distributed bool
 }
 
 // New creates a fresh schema with a pgidem table and drops it when t ends.
@@ -44,7 +46,9 @@ func New(t testing.TB) *DB {
 // NewCitus is New for a Citus distributed table.
 func NewCitus(t testing.TB) *DB {
 	t.Helper()
-	return create(t, EnvCitusURL, schema.DistributedSQL, "CREATE EXTENSION IF NOT EXISTS citus")
+	db := create(t, EnvCitusURL, schema.DistributedSQL, "CREATE EXTENSION IF NOT EXISTS citus")
+	db.Distributed = true
+	return db
 }
 
 func create(t testing.TB, env string, ddlFor func(string) (string, error), setup string) *DB {

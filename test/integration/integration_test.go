@@ -20,9 +20,17 @@ import (
 
 var errBoom = errors.New("boom")
 
+// eachDB runs test against a regular table and against a Citus distributed
+// table, as the subtests "postgres" and "citus". Each one is skipped when its
+// database URL is not set (see internal/pgtest).
+func eachDB(t *testing.T, test func(t *testing.T, db *pgtest.DB)) {
+	t.Run("postgres", func(t *testing.T) { test(t, pgtest.New(t)) })
+	t.Run("citus", func(t *testing.T) { test(t, pgtest.NewCitus(t)) })
+}
+
 func newStore(t *testing.T, db *pgtest.DB, ttl time.Duration) *pgidem.Store {
 	t.Helper()
-	s, err := pgidem.New(pgidem.Config{Table: db.Table, TTL: ttl, Secret: []byte("integration-secret")})
+	s, err := pgidem.New(pgidem.Config{Table: db.Table, Distributed: db.Distributed, TTL: ttl, Secret: []byte("integration-secret")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,8 +62,10 @@ func ok(status int, body string) pgidem.Response {
 	return pgidem.Response{Status: status, Body: []byte(body)}
 }
 
-func TestReplayAfterCommit(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestReplayAfterCommit(t *testing.T) { eachDB(t, testReplayAfterCommit) }
+
+func testReplayAfterCommit(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1", Scope: "orders.create", Request: []byte(`{"amount":100}`)}
 
@@ -71,7 +81,11 @@ func TestReplayAfterCommit(t *testing.T) {
 
 // Scenario 11: two requests with the same key at the same time.
 func TestConcurrentDuplicateWaitsAndReplays(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+	eachDB(t, testConcurrentDuplicateWaitsAndReplays)
+}
+
+func testConcurrentDuplicateWaitsAndReplays(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 
@@ -105,7 +119,11 @@ func TestConcurrentDuplicateWaitsAndReplays(t *testing.T) {
 
 // Scenario 11 + 14: the first request fails while the second one waits.
 func TestConcurrentDuplicateRunsAfterRollback(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+	eachDB(t, testConcurrentDuplicateRunsAfterRollback)
+}
+
+func testConcurrentDuplicateRunsAfterRollback(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 
@@ -138,8 +156,10 @@ func TestConcurrentDuplicateRunsAfterRollback(t *testing.T) {
 }
 
 // Scenario 12: same key, different request.
-func TestConflict(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestConflict(t *testing.T) { eachDB(t, testConflict) }
+
+func testConflict(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1", Scope: "orders.create", Request: []byte(`{"amount":100}`)}
 	if _, err := request(ctx, db, s, key, ok(201, ""), nil, nil); err != nil {
@@ -159,8 +179,10 @@ func TestConflict(t *testing.T) {
 }
 
 // Scenario 13: different subjects using the same key value.
-func TestSubjectsAreIsolated(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestSubjectsAreIsolated(t *testing.T) { eachDB(t, testSubjectsAreIsolated) }
+
+func testSubjectsAreIsolated(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	a := pgidem.Key{Subject: "user-a", Value: "shared"}
 	b := pgidem.Key{Subject: "user-b", Value: "shared"}
@@ -175,8 +197,10 @@ func TestSubjectsAreIsolated(t *testing.T) {
 }
 
 // Scenario 14: a failed request leaves nothing behind.
-func TestFailureIsNotRecorded(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestFailureIsNotRecorded(t *testing.T) { eachDB(t, testFailureIsNotRecorded) }
+
+func testFailureIsNotRecorded(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 
@@ -193,7 +217,11 @@ func TestFailureIsNotRecorded(t *testing.T) {
 // stores neither the key nor the operation's partial writes, whether the
 // operation returned an error or aborted the transaction.
 func TestCommitAfterFailureStoresNothing(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+	eachDB(t, testCommitAfterFailureStoresNothing)
+}
+
+func testCommitAfterFailureStoresNothing(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	side := db.Table + "_side"
 	if _, err := db.Pool.Exec(ctx, "CREATE TABLE "+side+" (note text)"); err != nil {
@@ -251,8 +279,10 @@ func TestCommitAfterFailureStoresNothing(t *testing.T) {
 }
 
 // Scenario 15: expired keys are treated as new and removed by Cleanup.
-func TestExpiryAndCleanup(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestExpiryAndCleanup(t *testing.T) { eachDB(t, testExpiryAndCleanup) }
+
+func testExpiryAndCleanup(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	const ttl = 200 * time.Millisecond
 	s := newStore(t, db, ttl)
 	old := pgidem.Key{Subject: "user-1", Value: "old", Request: []byte("a")}
@@ -289,8 +319,10 @@ func TestExpiryAndCleanup(t *testing.T) {
 	}
 }
 
-func TestEmptyBodyReplays(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestEmptyBodyReplays(t *testing.T) { eachDB(t, testEmptyBodyReplays) }
+
+func testEmptyBodyReplays(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 	if _, err := request(ctx, db, s, key, pgidem.Response{Status: 204}, nil, nil); err != nil {
@@ -302,8 +334,10 @@ func TestEmptyBodyReplays(t *testing.T) {
 	}
 }
 
-func TestDatabaseSQLAdapter(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestDatabaseSQLAdapter(t *testing.T) { eachDB(t, testDatabaseSQLAdapter) }
+
+func testDatabaseSQLAdapter(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	sqlDB, err := sql.Open("pgx", db.URL)
 	if err != nil {
