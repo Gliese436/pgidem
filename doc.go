@@ -13,6 +13,10 @@
 //   - If the work fails and the transaction rolls back, the key disappears
 //     too, and a retry runs the request again.
 //
+// Roll back whenever Do returns an error. Do also guards against a commit by
+// mistake: it rolls back to a savepoint taken before the key was claimed, so
+// neither the key nor any partial work from the failed request can commit.
+//
 // When two requests with the same key arrive at the same time, the second one
 // waits on the row lock held by the first, then replays the first response
 // once it commits, or runs itself if the first rolls back. Set

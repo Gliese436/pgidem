@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/Gliese436/pgidem/internal/pgtest"
 	"github.com/Gliese436/pgidem/pgxidem"
 	"github.com/Gliese436/pgidem/sqlidem"
+	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -184,6 +186,67 @@ func TestFailureIsNotRecorded(t *testing.T) {
 	res, err := request(ctx, db, s, key, ok(201, "retry"), nil, nil)
 	if err != nil || res.Replayed || string(res.Body) != "retry" {
 		t.Fatalf("retry: %+v %v", res, err)
+	}
+}
+
+// #17: a caller that commits after Do failed keeps its own earlier work but
+// stores neither the key nor the operation's partial writes, whether the
+// operation returned an error or aborted the transaction.
+func TestCommitAfterFailureStoresNothing(t *testing.T) {
+	db, ctx := pgtest.New(t), context.Background()
+	s := newStore(t, db, time.Hour)
+	side := db.Table + "_side"
+	if _, err := db.Pool.Exec(ctx, "CREATE TABLE "+side+" (note text)"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		fail func(ctx context.Context, tx pgx.Tx) error
+	}{
+		{"operation error", func(context.Context, pgx.Tx) error { return errBoom }},
+		{"aborted transaction", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, "SELECT 1/0")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := pgidem.Key{Subject: "user-1", Value: strings.ReplaceAll(tc.name, " ", "-")}
+			tx, err := db.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+			if _, err := tx.Exec(ctx, "INSERT INTO "+side+" VALUES ('before')"); err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.Do(ctx, pgxidem.Wrap(tx), key, func(ctx context.Context) (pgidem.Response, error) {
+				if _, err := tx.Exec(ctx, "INSERT INTO "+side+" VALUES ('partial')"); err != nil {
+					return pgidem.Response{}, err
+				}
+				return pgidem.Response{}, tc.fail(ctx, tx)
+			})
+			if err == nil {
+				t.Fatal("Do succeeded")
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatalf("commit after Do failed: %v", err)
+			}
+
+			var notes []string
+			rows, _ := db.Pool.Query(ctx, "SELECT note FROM "+side)
+			notes, err = pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil || len(notes) != 1 || notes[0] != "before" {
+				t.Fatalf("side table: %v (%v), want only the caller's own row", notes, err)
+			}
+			if _, err := db.Pool.Exec(ctx, "TRUNCATE "+side); err != nil {
+				t.Fatal(err)
+			}
+			res, err := request(ctx, db, s, key, ok(201, "retry"), nil, nil)
+			if err != nil || res.Replayed {
+				t.Fatalf("retry: %+v %v", res, err)
+			}
+		})
 	}
 }
 

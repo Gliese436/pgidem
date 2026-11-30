@@ -62,6 +62,37 @@ func TestLockTimeoutReturnsInProgress(t *testing.T) {
 	}
 }
 
+// #17: after ErrInProgress the caller's transaction is usable again, with
+// its own lock_timeout, because Do rolled back to its savepoint.
+func TestInProgressLeavesTransactionUsable(t *testing.T) {
+	db, ctx := pgtest.New(t), context.Background()
+	failFast, err := pgidem.New(pgidem.Config{Table: db.Table, Secret: []byte("integration-secret"), LockTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
+	release := holdKey(t, db, newStore(t, db, time.Hour), key)
+	defer release()
+
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // test cleanup
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '7s'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failFast.Do(ctx, pgxidem.Wrap(tx), key, func(context.Context) (pgidem.Response, error) {
+		return ok(500, "dup"), nil
+	}); !errors.Is(err, pgidem.ErrInProgress) {
+		t.Fatalf("got %v, want ErrInProgress", err)
+	}
+	var after string
+	if err := tx.QueryRow(ctx, "SHOW lock_timeout").Scan(&after); err != nil || after != "7s" {
+		t.Fatalf("lock_timeout after ErrInProgress: %q (%v), want 7s", after, err)
+	}
+}
+
 // LockTimeout must not leak into the rest of the caller's transaction.
 func TestLockTimeoutIsRestored(t *testing.T) {
 	db, ctx := pgtest.New(t), context.Background()

@@ -9,10 +9,12 @@ import (
 	"github.com/Gliese436/pgidem"
 )
 
-// fakeDB emulates the pgidem table for one transaction. It does not model
-// locking or expiry; those are covered by the integration tests.
+// fakeDB emulates the pgidem table for one transaction, including a single
+// savepoint. It does not model locking or expiry; those are covered by the
+// integration tests.
 type fakeDB struct {
-	rows map[string]*fakeRow
+	rows      map[string]*fakeRow
+	savepoint map[string]fakeRow // copy taken by SAVEPOINT, nil when none
 }
 
 type fakeRow struct {
@@ -44,7 +46,23 @@ func (f *fakeDB) QueryRow(_ context.Context, sql string, args ...any) pgidem.Row
 }
 
 func (f *fakeDB) Exec(_ context.Context, sql string, args ...any) (int64, error) {
-	if !strings.HasPrefix(sql, "UPDATE") {
+	switch {
+	case strings.HasPrefix(sql, "SAVEPOINT"):
+		f.savepoint = map[string]fakeRow{}
+		for k, r := range f.rows {
+			f.savepoint[k] = *r
+		}
+		return 0, nil
+	case strings.HasPrefix(sql, "ROLLBACK TO SAVEPOINT"):
+		f.rows = map[string]*fakeRow{}
+		for k, r := range f.savepoint {
+			f.rows[k] = &r
+		}
+		return 0, nil
+	case strings.HasPrefix(sql, "RELEASE SAVEPOINT"):
+		f.savepoint = nil
+		return 0, nil
+	case !strings.HasPrefix(sql, "UPDATE"):
 		return 0, errors.New("unexpected exec")
 	}
 	r := f.rows[id(args)]
@@ -137,6 +155,29 @@ func TestDoEmptyBodyIsCompleted(t *testing.T) {
 	})
 	if err != nil || !res.Replayed || res.Status != 204 {
 		t.Fatalf("replay: %+v %v", res, err)
+	}
+}
+
+// #17: a failed operation leaves no key behind, even without a rollback.
+func TestDoFailureUndoesClaim(t *testing.T) {
+	s, db, ctx := newStore(t), newFakeDB(), context.Background()
+	if _, err := s.Do(ctx, db, pgidem.Key{Subject: "u1", Value: "done"}, func(context.Context) (pgidem.Response, error) {
+		return pgidem.Response{Status: 201}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	if _, err := s.Do(ctx, db, pgidem.Key{Subject: "u1", Value: "failed"}, func(context.Context) (pgidem.Response, error) {
+		return pgidem.Response{}, boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want the operation's error", err)
+	}
+	if _, err := s.DoMany(ctx, db, []pgidem.Key{{Subject: "u1", Value: "a"}, {Subject: "u1", Value: "b"}},
+		func(context.Context) ([]pgidem.Response, error) { return []pgidem.Response{{Status: 201}}, nil }); err == nil {
+		t.Fatal("wrong number of responses accepted")
+	}
+	if len(db.rows) != 1 || db.rows["u1\x00done"] == nil || db.savepoint != nil {
+		t.Fatalf("rows after failures: %v, savepoint %v; want only the completed key", db.rows, db.savepoint)
 	}
 }
 
