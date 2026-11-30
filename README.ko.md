@@ -106,6 +106,11 @@ if err := tx.Commit(ctx); err != nil {
 | Citus | `schema.DistributedSQL`과 `Config.Distributed`로 지원합니다. Citus 13 단일 노드에서 테스트했습니다. 테이블은 `subject`로 분산됩니다. `Cleanup`은 `limit`을 지키지만, 진행 중인 요청이 잠근 행을 건너뛰지 못해 그 요청을 기다릴 수 있습니다. 대기 시간을 제한하려면 짧은 `lock_timeout`을 건 트랜잭션으로 호출하세요. 멀티 노드 클러스터라면 `citus.propagate_set_commands = 'local'`도 함께 겁니다. |
 | 멀티 마스터 (BDR, pgEdge/Spock, 양방향 논리 복제) | **지원하지 않습니다.** 노드끼리 유니크 제약을 실시간으로 공유하지 않아서, 두 노드가 같은 키를 받으면 둘 다 실행할 수 있습니다. 꼭 써야 한다면 같은 `subject`의 쓰기를 항상 같은 노드로 보내세요. |
 
+## 문서
+
+- [설계](docs/design.ko.md): 보장을 어떻게 구현했고 PostgreSQL의 어떤 동작에 기대는지
+- [시나리오](docs/scenarios.ko.md): 요청이 두 번 도착하는 경우와 각각의 테스트
+
 ## 테스트
 
 ```sh
