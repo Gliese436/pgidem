@@ -120,6 +120,13 @@ on the old secret reject fingerprints made with the new one.
 | Citus | Supported with `schema.DistributedSQL` and `Config.Distributed`, tested with Citus 13 on a single node. The table is sharded by `subject`. `Cleanup` honors `limit` but cannot skip rows locked by in-flight requests, so it may wait for them; give it a transaction with a short `lock_timeout` (and `citus.propagate_set_commands = 'local'` on multi-node clusters) to bound the wait. |
 | Multi-master (BDR, pgEdge/Spock, bidirectional logical replication) | **Not supported.** Nodes do not share unique constraints in real time, so two nodes can accept the same key and both run the request. If you must, route every write for a subject to the same node. |
 
+## Documentation
+
+- [Design](docs/design.md): how the guarantees are implemented, and which
+  PostgreSQL behaviors they rely on.
+- [Scenarios](docs/scenarios.md): the ways a request can arrive twice, and the
+  tests for each.
+
 ## Testing
 
 ```sh
