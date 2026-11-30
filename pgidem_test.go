@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -328,6 +329,9 @@ func TestDoInvalidKey(t *testing.T) {
 		{Subject: "u", Value: ""},
 		{Subject: "u", Value: "has space"},
 		{Subject: "u", Value: strings.Repeat("k", pgidem.MaxKeyLen+1)},
+		{Subject: strings.Repeat("s", pgidem.MaxSubjectLen+1), Value: "k"},
+		{Subject: "nul\x00byte", Value: "k"},
+		{Subject: "bad utf-8 \xff", Value: "k"},
 	} {
 		if _, err := s.Do(ctx, newFakeDB(), key, nil); !errors.Is(err, pgidem.ErrInvalidKey) {
 			t.Errorf("%q/%q: %v, want ErrInvalidKey", key.Subject, key.Value, err)
@@ -370,6 +374,31 @@ func TestDoManyMaxKeys(t *testing.T) {
 	}
 	if _, err := pgidem.New(pgidem.Config{MaxKeys: -1}); err == nil {
 		t.Fatal("negative MaxKeys accepted")
+	}
+}
+
+func TestDoLongestKeyAccepted(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	key := pgidem.Key{Subject: strings.Repeat("주", pgidem.MaxSubjectLen/3), Value: strings.Repeat("k", pgidem.MaxKeyLen)}
+	if _, err := s.Do(ctx, newFakeDB(), key, func(context.Context) (pgidem.Response, error) { return pgidem.Response{Status: 201}, nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A status that does not fit the integer column is refused instead of being
+// stored truncated, and nothing is left behind.
+func TestDoStatusOutOfRange(t *testing.T) {
+	s, db, ctx := newStore(t), newFakeDB(), context.Background()
+	for _, status := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
+		_, err := s.Do(ctx, db, pgidem.Key{Subject: "u1", Value: "k" + strconv.Itoa(status)}, func(context.Context) (pgidem.Response, error) {
+			return pgidem.Response{Status: status}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "32-bit") {
+			t.Errorf("status %d: %v, want a range error", status, err)
+		}
+	}
+	if len(db.rows) != 0 {
+		t.Fatalf("%d keys left behind", len(db.rows))
 	}
 }
 

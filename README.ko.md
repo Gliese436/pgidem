@@ -76,7 +76,7 @@ if err := tx.Commit(ctx); err != nil {
 | 오류 | 의미 | 일반적인 HTTP 매핑 |
 |---|---|---|
 | `ErrConflict` | 같은 키를 다른 요청에 재사용함 (`DoMany`에서는 다른 키 묶음) | 409 또는 422 |
-| `ErrInvalidKey` | 비었거나 너무 길거나 출력할 수 없는 문자가 있는 키, `DoMany`의 중복 키 또는 `MaxKeys`(기본 100개) 초과 | 400 |
+| `ErrInvalidKey` | 비었거나 너무 길거나 출력할 수 없는 문자가 있는 키, 비었거나 너무 길거나(1024바이트 초과) UTF-8이 아닌 subject, `DoMany`의 중복 키 또는 `MaxKeys`(기본 100개) 초과 | 400 |
 | `ErrInProgress` | 다른 요청이 `LockTimeout`보다 오래 키를 잡고 있음 | 409 + `Retry-After` |
 | `ErrRetry` | 직렬화 실패 또는 교착. 중복 실행은 없었음 | 새 트랜잭션으로 재시도 |
 | `ErrNotPrimary` | 데이터베이스가 쓰기를 받지 않음 | 503 |

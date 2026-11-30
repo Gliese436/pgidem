@@ -500,3 +500,34 @@ func testDoManyShuffledStorm(t *testing.T, db *pgtest.DB) {
 		t.Fatalf("operation ran %d times, want 1", n)
 	}
 }
+
+// The longest subject and key fit the primary key index even when they do
+// not compress, through the per-key and the batch statements.
+func TestLongestKeysFitTheIndex(t *testing.T) { eachDB(t, testLongestKeysFitTheIndex) }
+
+func testLongestKeysFitTheIndex(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
+	s := newStore(t, db, time.Hour)
+	random := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte('!' + rand.IntN('~'-'!'+1)) // printable ASCII, incompressible
+		}
+		return string(b)
+	}
+	keys := []pgidem.Key{
+		{Subject: random(pgidem.MaxSubjectLen), Value: random(pgidem.MaxKeyLen)},
+		{Subject: random(pgidem.MaxSubjectLen), Value: random(pgidem.MaxKeyLen)},
+	}
+	if _, err := request(ctx, db, s, keys[0], ok(201, ""), nil, nil); err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if _, err := doMany(ctx, db, s, keys[1:], []string{""}, nil); err != nil {
+		t.Fatalf("DoMany, one key: %v", err)
+	}
+	keys[1].Value = random(pgidem.MaxKeyLen)
+	keys = append(keys, pgidem.Key{Subject: random(pgidem.MaxSubjectLen), Value: random(pgidem.MaxKeyLen)})
+	if _, err := doMany(ctx, db, s, keys[1:], []string{"", ""}, nil); err != nil {
+		t.Fatalf("DoMany, batch: %v", err)
+	}
+}

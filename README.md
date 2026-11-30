@@ -85,7 +85,7 @@ whose columns or `(subject, key)` unique index differ from `schema.SQL`
 | Error | Meaning | Typical HTTP mapping |
 |---|---|---|
 | `ErrConflict` | Key reused with a different request (or a different key group in `DoMany`) | 409 or 422 |
-| `ErrInvalidKey` | Empty, too long or non-printable key; duplicate key or more than `MaxKeys` (default 100) keys in `DoMany` | 400 |
+| `ErrInvalidKey` | Empty, too long or non-printable key; empty, too long (over 1024 bytes) or invalid UTF-8 subject; duplicate key or more than `MaxKeys` (default 100) keys in `DoMany` | 400 |
 | `ErrInProgress` | Another request held the key longer than `LockTimeout` | 409 + `Retry-After` |
 | `ErrRetry` | Serialization failure or deadlock; nothing ran twice | retry in a new transaction |
 | `ErrNotPrimary` | The database does not accept writes | 503 |
