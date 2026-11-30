@@ -103,7 +103,7 @@ if err := tx.Commit(ctx); err != nil {
 | 읽기 복제본 | `Do`는 primary에서 실행해야 합니다. 복제본이나 `READ ONLY` 트랜잭션에서는 `ErrNotPrimary`를 돌려주고, `Check`로 시작 시점에 확인할 수 있습니다. |
 | `READ COMMITTED` (기본값) | 지원합니다. |
 | `REPEATABLE READ`, `SERIALIZABLE` | 안전하지만, 기다리던 중복 요청은 재생 대신 `ErrRetry`를 받습니다. 새 트랜잭션으로 재시도하세요. |
-| Citus | `schema.DistributedSQL`과 `Config.Distributed`로 지원합니다. 테이블은 `subject`로 분산됩니다. 이때 `Cleanup`은 만료된 키를 한 문장으로 모두 지우고 `limit`은 무시합니다. |
+| Citus | `schema.DistributedSQL`과 `Config.Distributed`로 지원합니다. 테이블은 `subject`로 분산됩니다. `Cleanup`은 `limit`을 지키지만, 진행 중인 요청이 잠근 행을 건너뛰지 못해 그 요청을 기다릴 수 있습니다. 대기 시간을 제한하려면 짧은 `lock_timeout`을 건 트랜잭션으로 호출하세요. 멀티 노드 클러스터라면 `citus.propagate_set_commands = 'local'`도 함께 겁니다. |
 | 멀티 마스터 (BDR, pgEdge/Spock, 양방향 논리 복제) | **지원하지 않습니다.** 노드끼리 유니크 제약을 실시간으로 공유하지 않아서, 두 노드가 같은 키를 받으면 둘 다 실행할 수 있습니다. 꼭 써야 한다면 같은 `subject`의 쓰기를 항상 같은 노드로 보내세요. |
 
 ## 테스트

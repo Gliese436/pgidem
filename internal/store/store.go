@@ -25,9 +25,13 @@ type Statements struct {
 	Save string
 	// Cleanup deletes up to N expired keys, skipping rows that are in use. Args: limit.
 	Cleanup string
-	// CleanupAll deletes every expired key in one statement, for distributed
-	// tables where Cleanup's locking subquery is not supported. No args.
-	CleanupAll string
+	// CleanupDistributed is Cleanup for Citus distributed tables, which do not
+	// support FOR UPDATE in the subquery. Citus runs the subquery first, then
+	// deletes the rows it picked. A row picked there can be taken over by a
+	// new request before the delete reaches it, so the delete waits for that
+	// request and checks expires_at again: a taken-over key is kept.
+	// Args: limit.
+	CleanupDistributed string
 	// Check reports whether the server is a standby, whether the table
 	// exists, and what is wrong with its layout ("" when nothing is). No args.
 	Check string
@@ -63,7 +67,11 @@ WHERE expires_at <= statement_timestamp()
 ORDER BY expires_at LIMIT $1
 FOR UPDATE SKIP LOCKED)`,
 
-		CleanupAll: `DELETE FROM ` + t + ` WHERE expires_at <= statement_timestamp()`,
+		CleanupDistributed: `DELETE FROM ` + t + `
+WHERE expires_at <= statement_timestamp() AND (subject, key) IN (
+SELECT subject, key FROM ` + t + `
+WHERE expires_at <= statement_timestamp()
+ORDER BY expires_at LIMIT $1)`,
 
 		Check: strings.Replace(checkSQL, "{{table}}", strings.ReplaceAll(t, `'`, `''`), 1),
 	}, nil
