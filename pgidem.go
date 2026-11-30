@@ -296,11 +296,20 @@ func (s *Store) Cleanup(ctx context.Context, db DB, limit int) (int64, error) {
 // ErrNoTable is returned by Check when the configured table does not exist.
 var ErrNoTable = errors.New("pgidem: table does not exist")
 
-// Check verifies that db accepts writes and that the table exists. Call it
-// once at startup; Do does not repeat these checks.
+// ErrBadSchema is returned by Check when the table does not have the layout
+// created by schema.SQL. The error message lists what differs.
+var ErrBadSchema = errors.New("pgidem: table does not match the expected schema")
+
+// Check verifies that db accepts writes and that the table exists with the
+// layout pgidem needs: the columns of schema.SQL with their types, and a unique
+// index on (subject, key), without which duplicate requests can both run.
+// Columns you add are allowed if they are nullable or have a default.
+//
+// Call it once at startup; Do does not repeat these checks.
 func (s *Store) Check(ctx context.Context, db DB) error {
 	var standby, exists bool
-	if err := db.QueryRow(ctx, s.stmt.Check).Scan(&standby, &exists); err != nil {
+	var problems string
+	if err := db.QueryRow(ctx, s.stmt.Check).Scan(&standby, &exists, &problems); err != nil {
 		return classify("check", err)
 	}
 	if standby {
@@ -308,6 +317,9 @@ func (s *Store) Check(ctx context.Context, db DB) error {
 	}
 	if !exists {
 		return ErrNoTable
+	}
+	if problems != "" {
+		return fmt.Errorf("%w: %s", ErrBadSchema, problems)
 	}
 	return nil
 }
