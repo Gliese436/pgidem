@@ -86,7 +86,8 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      # Only the Citus tests run in this job; the others skip without their URL.
+      # Only the Citus subtests run in this job; the PostgreSQL ones skip
+      # without their URL.
       PGIDEM_TEST_CITUS_URL: postgres://postgres:pgidem@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v5
@@ -94,4 +95,4 @@ jobs:
         with:
           go-version: stable
       - name: go test -race (Citus)
-        run: go test -race -count=1 -run Citus -v ./test/integration/
+        run: go test -race -count=1 ./test/integration/

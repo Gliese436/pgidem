@@ -41,10 +41,12 @@ func holdKey(t *testing.T, db *pgtest.DB, s *pgidem.Store, key pgidem.Key) (rele
 }
 
 // #2, #3: a bounded wait fails with ErrInProgress and keeps the driver error.
-func TestLockTimeoutReturnsInProgress(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestLockTimeoutReturnsInProgress(t *testing.T) { eachDB(t, testLockTimeoutReturnsInProgress) }
+
+func testLockTimeoutReturnsInProgress(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	waiting := newStore(t, db, time.Hour)
-	failFast, err := pgidem.New(pgidem.Config{Table: db.Table, Secret: []byte("integration-secret"), LockTimeout: 50 * time.Millisecond})
+	failFast, err := pgidem.New(pgidem.Config{Table: db.Table, Distributed: db.Distributed, Secret: []byte("integration-secret"), LockTimeout: 50 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,8 +72,12 @@ func TestLockTimeoutReturnsInProgress(t *testing.T) {
 // #17: after ErrInProgress the caller's transaction is usable again, with
 // its own lock_timeout, because Do rolled back to its savepoint.
 func TestInProgressLeavesTransactionUsable(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
-	failFast, err := pgidem.New(pgidem.Config{Table: db.Table, Secret: []byte("integration-secret"), LockTimeout: 50 * time.Millisecond})
+	eachDB(t, testInProgressLeavesTransactionUsable)
+}
+
+func testInProgressLeavesTransactionUsable(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
+	failFast, err := pgidem.New(pgidem.Config{Table: db.Table, Distributed: db.Distributed, Secret: []byte("integration-secret"), LockTimeout: 50 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,9 +105,11 @@ func TestInProgressLeavesTransactionUsable(t *testing.T) {
 }
 
 // LockTimeout must not leak into the rest of the caller's transaction.
-func TestLockTimeoutIsRestored(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
-	s, err := pgidem.New(pgidem.Config{Table: db.Table, LockTimeout: 50 * time.Millisecond})
+func TestLockTimeoutIsRestored(t *testing.T) { eachDB(t, testLockTimeoutIsRestored) }
+
+func testLockTimeoutIsRestored(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
+	s, err := pgidem.New(pgidem.Config{Table: db.Table, Distributed: db.Distributed, LockTimeout: 50 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +138,10 @@ func TestLockTimeoutIsRestored(t *testing.T) {
 }
 
 // #5: serialization failures are reported as ErrRetry.
-func TestRepeatableReadReturnsErrRetry(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestRepeatableReadReturnsErrRetry(t *testing.T) { eachDB(t, testRepeatableReadReturnsErrRetry) }
+
+func testRepeatableReadReturnsErrRetry(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 	release := holdKey(t, db, s, key)
@@ -158,8 +168,10 @@ func TestRepeatableReadReturnsErrRetry(t *testing.T) {
 
 // #9: writes on a read-only transaction are reported as ErrNotPrimary,
 // through both adapters.
-func TestReadOnlyReturnsErrNotPrimary(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestReadOnlyReturnsErrNotPrimary(t *testing.T) { eachDB(t, testReadOnlyReturnsErrNotPrimary) }
+
+func testReadOnlyReturnsErrNotPrimary(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	key := pgidem.Key{Subject: "user-1", Value: "key-1"}
 	noop := func(context.Context) (pgidem.Response, error) { return ok(201, ""), nil }
@@ -188,8 +200,10 @@ func TestReadOnlyReturnsErrNotPrimary(t *testing.T) {
 	}
 }
 
-func TestCheck(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestCheck(t *testing.T) { eachDB(t, testCheck) }
+
+func testCheck(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	if err := newStore(t, db, time.Hour).Check(ctx, pgxidem.Wrap(db.Pool)); err != nil {
 		t.Fatalf("primary with table: %v", err)
 	}
@@ -204,8 +218,10 @@ func TestCheck(t *testing.T) {
 
 // #18: Check rejects a table pgidem cannot rely on, and accepts additions
 // that leave its statements working.
-func TestCheckSchema(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestCheckSchema(t *testing.T) { eachDB(t, testCheckSchema) }
+
+func testCheckSchema(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	ns := db.Table[:strings.IndexByte(db.Table, '.')]
 	const cols = `subject text NOT NULL, key text NOT NULL, request_hash bytea NOT NULL,
 		status integer, response bytea, created_at timestamptz NOT NULL DEFAULT now(),
@@ -278,8 +294,10 @@ func doMany(ctx context.Context, db *pgtest.DB, s *pgidem.Store, keys []pgidem.K
 }
 
 // #8: DoMany runs once for the whole group and replays it in caller order.
-func TestDoManyRunsOnceAndReplays(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestDoManyRunsOnceAndReplays(t *testing.T) { eachDB(t, testDoManyRunsOnceAndReplays) }
+
+func testDoManyRunsOnceAndReplays(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	keys := []pgidem.Key{{Subject: "u", Value: "b"}, {Subject: "u", Value: "a"}}
 
@@ -293,8 +311,10 @@ func TestDoManyRunsOnceAndReplays(t *testing.T) {
 	}
 }
 
-func TestDoManyRejectsBadGroups(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestDoManyRejectsBadGroups(t *testing.T) { eachDB(t, testDoManyRejectsBadGroups) }
+
+func testDoManyRejectsBadGroups(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	if _, err := doMany(ctx, db, s, []pgidem.Key{{Subject: "u", Value: "a"}}, []string{"a"}, nil); err != nil {
 		t.Fatal(err)
@@ -315,8 +335,10 @@ func TestDoManyRejectsBadGroups(t *testing.T) {
 }
 
 // #8: overlapping key sets given in opposite orders do not deadlock.
-func TestDoManyOppositeOrderNoDeadlock(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestDoManyOppositeOrderNoDeadlock(t *testing.T) { eachDB(t, testDoManyOppositeOrderNoDeadlock) }
+
+func testDoManyOppositeOrderNoDeadlock(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	ab := []pgidem.Key{{Subject: "u", Value: "a"}, {Subject: "u", Value: "b"}}
 	ba := []pgidem.Key{{Subject: "u", Value: "b"}, {Subject: "u", Value: "a"}}
@@ -349,8 +371,10 @@ func TestDoManyOppositeOrderNoDeadlock(t *testing.T) {
 
 // #16: the batch statements round-trip subjects, statuses and bodies that
 // need escaping or line wrapping, through both adapters.
-func TestDoManyBatchEncoding(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestDoManyBatchEncoding(t *testing.T) { eachDB(t, testDoManyBatchEncoding) }
+
+func testDoManyBatchEncoding(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	subjects := []string{`quote"d`, `back\slash`, "{brace,comma}", "NULL", "공백 있는 주체"}
 	long := strings.Repeat("0123456789", 50) // base64 longer than one 76-char line
@@ -399,8 +423,10 @@ func TestDoManyBatchEncoding(t *testing.T) {
 
 // #16: concurrent batches over the same keys in different orders never
 // deadlock: one runs, the rest wait and replay.
-func TestDoManyShuffledStorm(t *testing.T) {
-	db, ctx := pgtest.New(t), context.Background()
+func TestDoManyShuffledStorm(t *testing.T) { eachDB(t, testDoManyShuffledStorm) }
+
+func testDoManyShuffledStorm(t *testing.T, db *pgtest.DB) {
+	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
 	base := make([]pgidem.Key, 20)
 	for i := range base {
