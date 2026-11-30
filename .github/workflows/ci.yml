@@ -45,9 +45,9 @@ jobs:
         include:
           # Oldest and newest supported PostgreSQL on the latest Go,
           # plus the minimum Go version from go.mod.
-          - { go: stable, postgres: "14" }
-          - { go: stable, postgres: "17" }
-          - { go: "1.23.x", postgres: "17" }
+          - { go: stable, postgres: "15" }
+          - { go: stable, postgres: "18" }
+          - { go: "1.25.x", postgres: "18" }
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine

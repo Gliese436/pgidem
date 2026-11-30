@@ -3,7 +3,7 @@
 // Tests are skipped unless PGIDEM_TEST_DATABASE_URL points to a database the
 // tests may write to, for example:
 //
-//	docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
+//	docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:18-alpine
 //	PGIDEM_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 //
 // Include sslmode=disable for a local server: the database/sql tests also

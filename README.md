@@ -17,7 +17,7 @@ replays that response to every retry.
 go get github.com/Gliese436/pgidem
 ```
 
-Requires Go 1.23+ and PostgreSQL 14+.
+Requires Go 1.25+ and PostgreSQL 15+.
 
 ## Usage
 
@@ -154,7 +154,7 @@ on the old secret reject fingerprints made with the new one.
 ## Testing
 
 ```sh
-docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
+docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:18-alpine
 PGIDEM_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 ```
 
