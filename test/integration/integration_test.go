@@ -16,6 +16,7 @@ import (
 	"github.com/Gliese436/pgidem/sqlidem"
 	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/lib/pq"
 )
 
 var errBoom = errors.New("boom")
@@ -26,6 +27,25 @@ var errBoom = errors.New("boom")
 func eachDB(t *testing.T, test func(t *testing.T, db *pgtest.DB)) {
 	t.Run("postgres", func(t *testing.T) { test(t, pgtest.New(t)) })
 	t.Run("citus", func(t *testing.T) { test(t, pgtest.NewCitus(t)) })
+}
+
+// sqlDrivers are the database/sql drivers sqlidem is tested with:
+// github.com/jackc/pgx/v5/stdlib and github.com/lib/pq.
+var sqlDrivers = []string{"pgx", "postgres"}
+
+// eachSQLDriver opens db through every driver in sqlDrivers and runs test with
+// it, as a subtest named after the driver.
+func eachSQLDriver(t *testing.T, db *pgtest.DB, test func(t *testing.T, sqlDB *sql.DB)) {
+	for _, driver := range sqlDrivers {
+		t.Run(driver, func(t *testing.T) {
+			sqlDB, err := sql.Open(driver, db.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { sqlDB.Close() })
+			test(t, sqlDB)
+		})
+	}
 }
 
 func newStore(t *testing.T, db *pgtest.DB, ttl time.Duration) *pgidem.Store {
@@ -339,33 +359,32 @@ func TestDatabaseSQLAdapter(t *testing.T) { eachDB(t, testDatabaseSQLAdapter) }
 func testDatabaseSQLAdapter(t *testing.T, db *pgtest.DB) {
 	ctx := context.Background()
 	s := newStore(t, db, time.Hour)
-	sqlDB, err := sql.Open("pgx", db.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sqlDB.Close() })
-
-	run := func(body string) pgidem.Result {
-		t.Helper()
-		tx, err := sqlDB.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
+	eachSQLDriver(t, db, func(t *testing.T, sqlDB *sql.DB) {
+		key := pgidem.Key{Subject: "user-1", Value: "key-" + t.Name(), Request: []byte("a")}
+		run := func(key pgidem.Key, body string) (pgidem.Result, error) {
+			t.Helper()
+			tx, err := sqlDB.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback() //nolint:errcheck // no-op after commit
+			res, err := s.Do(ctx, sqlidem.Wrap(tx), key,
+				func(context.Context) (pgidem.Response, error) { return ok(201, body), nil })
+			if err != nil {
+				return res, err
+			}
+			return res, tx.Commit()
 		}
-		defer tx.Rollback() //nolint:errcheck // no-op after commit
-		res, err := s.Do(ctx, sqlidem.Wrap(tx), pgidem.Key{Subject: "user-1", Value: "key-1"},
-			func(context.Context) (pgidem.Response, error) { return ok(201, body), nil })
-		if err != nil {
-			t.Fatal(err)
+		if res, err := run(key, "first"); err != nil || res.Replayed {
+			t.Fatalf("first: %+v %v", res, err)
 		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
+		if res, err := run(key, "second"); err != nil || !res.Replayed || string(res.Body) != "first" {
+			t.Fatalf("second: %+v %v", res, err)
 		}
-		return res
-	}
-	if res := run("first"); res.Replayed {
-		t.Fatalf("first: %+v", res)
-	}
-	if res := run("second"); !res.Replayed || string(res.Body) != "first" {
-		t.Fatalf("second: %+v", res)
-	}
+		other := key
+		other.Request = []byte("b")
+		if _, err := run(other, "third"); !errors.Is(err, pgidem.ErrConflict) {
+			t.Fatalf("different request: %v, want ErrConflict", err)
+		}
+	})
 }

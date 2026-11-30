@@ -57,7 +57,7 @@ if err := tx.Commit(ctx); err != nil {
 // res.Replayed가 true이면 저장된 응답입니다.
 ```
 
-`database/sql`(pgx/stdlib, lib/pq)을 쓰면 `sqlidem.Wrap(tx)`를 사용합니다.
+`database/sql`을 쓰면 `sqlidem.Wrap(tx)`를 사용합니다. pgx/stdlib와 lib/pq로 테스트했습니다.
 배치 요청처럼 작업 하나를 키 여러 개로 보호하려면 `DoMany`를 씁니다.
 만료된 키는 `store.Cleanup`을 주기적으로 실행해 지우고, 시작할 때 `store.Check`로 설정을 한 번 확인합니다.
 `Check`는 쓰기를 받지 않는 서버, 테이블 없음, 그리고 컬럼이나 `(subject, key)` 유니크 인덱스가 `schema.SQL`과 다른 테이블(`ErrBadSchema`)을 알려 줍니다.
@@ -115,7 +115,7 @@ if err := tx.Commit(ctx); err != nil {
 
 ```sh
 docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
-PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
+PGIDEM_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 ```
 
 Citus에서도 통합 테스트를 돌리려면 클러스터를 띄우고, 스크립트가 출력한 URL을 `PGIDEM_TEST_CITUS_URL`에 지정합니다. 각 테스트는 `postgres`와 `citus` 하위 테스트로 나뉩니다.

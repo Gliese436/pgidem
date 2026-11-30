@@ -218,19 +218,17 @@ func testReadOnlyReturnsErrNotPrimary(t *testing.T, db *pgtest.DB) {
 		t.Fatalf("pgx: got %v, want ErrNotPrimary", err)
 	}
 
-	sqlDB, err := sql.Open("pgx", db.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	stx, err := sqlDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stx.Rollback() //nolint:errcheck // test cleanup
-	if _, err := s.Do(ctx, sqlidem.Wrap(stx), key, noop); !errors.Is(err, pgidem.ErrNotPrimary) {
-		t.Fatalf("database/sql: got %v, want ErrNotPrimary", err)
-	}
+	// Through database/sql the SQLSTATE comes from each driver's own error type.
+	eachSQLDriver(t, db, func(t *testing.T, sqlDB *sql.DB) {
+		stx, err := sqlDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stx.Rollback() //nolint:errcheck // test cleanup
+		if _, err := s.Do(ctx, sqlidem.Wrap(stx), key, noop); !errors.Is(err, pgidem.ErrNotPrimary) {
+			t.Fatalf("got %v, want ErrNotPrimary", err)
+		}
+	})
 }
 
 func TestCheck(t *testing.T) { eachDB(t, testCheck) }
@@ -293,14 +291,11 @@ func testCheckSchema(t *testing.T, db *pgtest.DB) {
 	}
 
 	// The same query through database/sql, which cannot scan NULL into a string.
-	sqlDB, err := sql.Open("pgx", db.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	if err := newStore(t, db, time.Hour).Check(ctx, sqlidem.Wrap(sqlDB)); err != nil {
-		t.Fatalf("database/sql: %v", err)
-	}
+	eachSQLDriver(t, db, func(t *testing.T, sqlDB *sql.DB) {
+		if err := newStore(t, db, time.Hour).Check(ctx, sqlidem.Wrap(sqlDB)); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // doMany runs DoMany in its own transaction and commits on success.
@@ -433,25 +428,46 @@ func testDoManyBatchEncoding(t *testing.T, db *pgtest.DB) {
 		t.Fatal(err)
 	}
 
-	sqlDB, err := sql.Open("pgx", db.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	stx, err := sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stx.Rollback() //nolint:errcheck // test cleanup
-	got, err := run(sqlidem.Wrap(stx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, r := range got {
-		if !r.Replayed || r.Status != want[i].Status || string(r.Body) != string(want[i].Body) || r.Body == nil {
-			t.Errorf("key %d (%q): got %+v, want replay of %+v", i, keys[i].Subject, r, want[i])
+	eachSQLDriver(t, db, func(t *testing.T, sqlDB *sql.DB) {
+		stx, err := sqlDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		defer stx.Rollback() //nolint:errcheck // test cleanup
+		got, err := run(sqlidem.Wrap(stx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, r := range got {
+			if !r.Replayed || r.Status != want[i].Status || string(r.Body) != string(want[i].Body) || r.Body == nil {
+				t.Errorf("key %d (%q): got %+v, want replay of %+v", i, keys[i].Subject, r, want[i])
+			}
+		}
+
+		// New keys saved and replayed through this driver alone.
+		fresh := make([]pgidem.Key, len(keys))
+		for i, k := range keys {
+			fresh[i] = pgidem.Key{Subject: k.Subject, Value: k.Value + "-" + t.Name()} // the subtest name holds the driver
+		}
+		for round := range 2 {
+			tx, err := sqlDB.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.DoMany(ctx, sqlidem.Wrap(tx), fresh, func(context.Context) ([]pgidem.Response, error) { return want, nil })
+			if err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			for i, r := range got {
+				if r.Replayed != (round == 1) || r.Status != want[i].Status || string(r.Body) != string(want[i].Body) {
+					t.Errorf("round %d, key %d: got %+v, want %+v", round, i, r, want[i])
+				}
+			}
+		}
+	})
 }
 
 // #16: concurrent batches over the same keys in different orders never

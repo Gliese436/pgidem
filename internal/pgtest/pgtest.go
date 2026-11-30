@@ -4,7 +4,10 @@
 // tests may write to, for example:
 //
 //	docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
-//	PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
+//	PGIDEM_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
+//
+// Include sslmode=disable for a local server: the database/sql tests also
+// run through github.com/lib/pq, which requires SSL by default.
 //
 // Citus tests are skipped unless PGIDEM_TEST_CITUS_URL points to a database
 // with the citus extension available. scripts/citus-cluster.sh starts a

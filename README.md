@@ -59,7 +59,8 @@ if err := tx.Commit(ctx); err != nil {
 // res.Replayed reports whether this is a stored response.
 ```
 
-Use `sqlidem.Wrap(tx)` for `database/sql` (pgx/stdlib or lib/pq).
+Use `sqlidem.Wrap(tx)` for `database/sql`; it is tested with pgx/stdlib and
+lib/pq.
 `DoMany` guards one operation with several keys, such as a batch request.
 Run `store.Cleanup` periodically to delete expired keys, and `store.Check`
 once at startup: it reports a read-only server, a missing table, or a table
@@ -131,7 +132,7 @@ on the old secret reject fingerprints made with the new one.
 
 ```sh
 docker run -d --rm --name pgidem-test -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:17-alpine
-PGIDEM_TEST_DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres go test ./...
+PGIDEM_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:55432/postgres?sslmode=disable' go test ./...
 ```
 
 To run the integration tests on Citus as well, start a cluster and set
