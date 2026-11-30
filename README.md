@@ -62,7 +62,9 @@ if err := tx.Commit(ctx); err != nil {
 Use `sqlidem.Wrap(tx)` for `database/sql` (pgx/stdlib or lib/pq).
 `DoMany` guards one operation with several keys, such as a batch request.
 Run `store.Cleanup` periodically to delete expired keys, and `store.Check`
-once at startup.
+once at startup: it reports a read-only server, a missing table, or a table
+whose columns or `(subject, key)` unique index differ from `schema.SQL`
+(`ErrBadSchema`). Extra columns are fine if they are nullable or have a default.
 
 ## Guarantees
 

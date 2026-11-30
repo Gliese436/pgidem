@@ -28,7 +28,8 @@ type Statements struct {
 	// CleanupAll deletes every expired key in one statement, for distributed
 	// tables where Cleanup's locking subquery is not supported. No args.
 	CleanupAll string
-	// Check reports whether the server is a standby and whether the table exists. No args.
+	// Check reports whether the server is a standby, whether the table
+	// exists, and what is wrong with its layout ("" when nothing is). No args.
 	Check string
 }
 
@@ -64,9 +65,53 @@ FOR UPDATE SKIP LOCKED)`,
 
 		CleanupAll: `DELETE FROM ` + t + ` WHERE expires_at <= statement_timestamp()`,
 
-		Check: `SELECT pg_is_in_recovery(), to_regclass('` + strings.ReplaceAll(t, `'`, `''`) + `') IS NOT NULL`,
+		Check: strings.Replace(checkSQL, "{{table}}", strings.ReplaceAll(t, `'`, `''`), 1),
 	}, nil
 }
+
+// checkSQL compares the table with the layout pgidem relies on. Columns the
+// caller added are allowed unless they would make pgidem's INSERT fail.
+//
+// The unique index must match what ON CONFLICT (subject, key) can use as an
+// arbiter: valid, not deferrable, not partial, exactly these two key columns.
+// The CHECK constraint in schema.SQL is not compared, since pgidem always
+// writes status and response together.
+const checkSQL = `WITH t(oid) AS (SELECT to_regclass('{{table}}')),
+want(attname, typ, nullable) AS (VALUES
+    ('subject', 'text'::regtype, false), ('key', 'text', false),
+    ('request_hash', 'bytea', false), ('status', 'integer', true),
+    ('response', 'bytea', true), ('created_at', 'timestamptz', false),
+    ('expires_at', 'timestamptz', false)),
+cols AS (
+    SELECT a.attname::text AS attname, a.atttypid::regtype AS typ, a.attnotnull,
+           a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '' AS hasdef
+    FROM t JOIN pg_attribute a ON a.attrelid = t.oid
+    WHERE a.attnum > 0 AND NOT a.attisdropped),
+problems(p) AS (
+    SELECT format('column %s is missing', w.attname)
+    FROM want w LEFT JOIN cols c USING (attname) WHERE c.attname IS NULL
+    UNION ALL
+    SELECT format('column %s has type %s, want %s', w.attname, c.typ, w.typ)
+    FROM want w JOIN cols c USING (attname) WHERE c.typ <> w.typ
+    UNION ALL
+    SELECT format('column %s must allow NULL', w.attname)
+    FROM want w JOIN cols c USING (attname) WHERE w.nullable AND c.attnotnull
+    UNION ALL
+    SELECT format('column %s is NOT NULL without a default', c.attname)
+    FROM cols c WHERE c.attnotnull AND NOT c.hasdef
+      AND c.attname NOT IN (SELECT attname FROM want)
+    UNION ALL
+    SELECT 'no unique index on (subject, key)' FROM t
+    WHERE t.oid IS NOT NULL AND NOT EXISTS (
+        SELECT FROM pg_index i
+        WHERE i.indrelid = t.oid AND i.indisunique AND i.indisvalid AND i.indimmediate
+          AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts = 2
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a
+               WHERE a.attrelid = t.oid AND a.attnum IN (i.indkey[0], i.indkey[1]))
+              = ARRAY['key', 'subject']))
+SELECT pg_is_in_recovery(), t.oid IS NOT NULL,
+       CASE WHEN t.oid IS NULL THEN '' ELSE coalesce((SELECT string_agg(p, '; ') FROM problems), '') END
+FROM t`
 
 // QuoteTable quotes a table name of the form "table" or "schema.table".
 func QuoteTable(name string) (string, error) {

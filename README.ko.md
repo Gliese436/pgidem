@@ -60,6 +60,8 @@ if err := tx.Commit(ctx); err != nil {
 `database/sql`(pgx/stdlib, lib/pq)을 쓰면 `sqlidem.Wrap(tx)`를 사용합니다.
 배치 요청처럼 작업 하나를 키 여러 개로 보호하려면 `DoMany`를 씁니다.
 만료된 키는 `store.Cleanup`을 주기적으로 실행해 지우고, 시작할 때 `store.Check`로 설정을 한 번 확인합니다.
+`Check`는 쓰기를 받지 않는 서버, 테이블 없음, 그리고 컬럼이나 `(subject, key)` 유니크 인덱스가 `schema.SQL`과 다른 테이블(`ErrBadSchema`)을 알려 줍니다.
+직접 추가한 컬럼은 NULL을 허용하거나 기본값이 있으면 괜찮습니다.
 
 ## 보장
 

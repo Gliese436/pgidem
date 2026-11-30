@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,6 +164,58 @@ func TestCheck(t *testing.T) {
 	}
 	if err := missing.Check(ctx, pgxidem.Wrap(db.Pool)); !errors.Is(err, pgidem.ErrNoTable) {
 		t.Fatalf("missing table: %v, want ErrNoTable", err)
+	}
+}
+
+// #18: Check rejects a table pgidem cannot rely on, and accepts additions
+// that leave its statements working.
+func TestCheckSchema(t *testing.T) {
+	db, ctx := pgtest.New(t), context.Background()
+	ns := db.Table[:strings.IndexByte(db.Table, '.')]
+	const cols = `subject text NOT NULL, key text NOT NULL, request_hash bytea NOT NULL,
+		status integer, response bytea, created_at timestamptz NOT NULL DEFAULT now(),
+		expires_at timestamptz NOT NULL`
+
+	for _, tc := range []struct {
+		name, ddl, want string // ddl is run with {t} set to the table; want "" means Check passes
+	}{
+		{"extra columns and reversed key", `CREATE TABLE {t} (id bigserial PRIMARY KEY, note text, tenant int NOT NULL DEFAULT 0, ` + cols + `, UNIQUE (key, subject))`, ""},
+		{"no unique index", `CREATE TABLE {t} (` + cols + `)`, "no unique index on (subject, key)"},
+		{"unique on one column", `CREATE TABLE {t} (` + cols + `, UNIQUE (key))`, "no unique index on (subject, key)"},
+		{"partial unique index", `CREATE TABLE {t} (` + cols + `); CREATE UNIQUE INDEX ON {t} (subject, key) WHERE status IS NOT NULL`, "no unique index on (subject, key)"},
+		{"deferrable unique", `CREATE TABLE {t} (` + cols + `, UNIQUE (subject, key) DEFERRABLE)`, "no unique index on (subject, key)"},
+		{"missing column", `CREATE TABLE {t} (subject text, key text, request_hash bytea, status integer, response bytea, expires_at timestamptz, PRIMARY KEY (subject, key))`, "column created_at is missing"},
+		{"wrong type", `CREATE TABLE {t} (` + strings.Replace(cols, "status integer", "status text", 1) + `, PRIMARY KEY (subject, key))`, "column status has type text, want integer"},
+		{"not null status", `CREATE TABLE {t} (` + strings.Replace(cols, "status integer", "status integer NOT NULL", 1) + `, PRIMARY KEY (subject, key))`, "column status must allow NULL"},
+		{"required extra column", `CREATE TABLE {t} (` + cols + `, tenant int NOT NULL, PRIMARY KEY (subject, key))`, "column tenant is NOT NULL without a default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := ns + ".t_" + strings.ReplaceAll(tc.name, " ", "_")
+			if _, err := db.Pool.Exec(ctx, strings.ReplaceAll(tc.ddl, "{t}", table)); err != nil {
+				t.Fatal(err)
+			}
+			s, err := pgidem.New(pgidem.Config{Table: table})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.Check(ctx, pgxidem.Wrap(db.Pool))
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("got %v, want nil", err)
+			case tc.want != "" && (!errors.Is(err, pgidem.ErrBadSchema) || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("got %v, want ErrBadSchema mentioning %q", err, tc.want)
+			}
+		})
+	}
+
+	// The same query through database/sql, which cannot scan NULL into a string.
+	sqlDB, err := sql.Open("pgx", db.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	if err := newStore(t, db, time.Hour).Check(ctx, sqlidem.Wrap(sqlDB)); err != nil {
+		t.Fatalf("database/sql: %v", err)
 	}
 }
 
