@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Gliese436/pgidem/internal/fingerprint"
 	"github.com/Gliese436/pgidem/internal/store"
@@ -24,6 +26,10 @@ const DefaultTTL = 24 * time.Hour
 
 // MaxKeyLen is the maximum length of a key value in bytes.
 const MaxKeyLen = 255
+
+// MaxSubjectLen is the maximum length of a subject in bytes. Together with
+// the key it must fit in one entry of the table's primary key index.
+const MaxSubjectLen = 1024
 
 // DefaultMaxKeys is the most keys one DoMany call accepts when
 // Config.MaxKeys is zero.
@@ -271,6 +277,13 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 	}
 	if len(resps) != len(keys) {
 		return nil, fmt.Errorf("pgidem: operation returned %d responses for %d keys", len(resps), len(keys))
+	}
+	for _, resp := range resps {
+		// The status column is an integer; a larger value would be
+		// truncated and replayed wrong.
+		if resp.Status < math.MinInt32 || resp.Status > math.MaxInt32 {
+			return nil, fmt.Errorf("pgidem: operation returned status %d, outside the range of a 32-bit integer", resp.Status)
+		}
 	}
 	for i, resp := range resps {
 		if resp.Body == nil {
@@ -579,7 +592,12 @@ func (s *Store) Check(ctx context.Context, db DB) error {
 }
 
 func validate(key Key) error {
-	if key.Subject == "" || key.Value == "" || len(key.Value) > MaxKeyLen {
+	if key.Subject == "" || key.Value == "" || len(key.Value) > MaxKeyLen || len(key.Subject) > MaxSubjectLen {
+		return ErrInvalidKey
+	}
+	// PostgreSQL text holds valid UTF-8 without NUL bytes; anything else
+	// would fail in the database with a less useful error.
+	if !utf8.ValidString(key.Subject) || strings.IndexByte(key.Subject, 0) >= 0 {
 		return ErrInvalidKey
 	}
 	for i := 0; i < len(key.Value); i++ {
