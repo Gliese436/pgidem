@@ -21,6 +21,10 @@ const DefaultTTL = 24 * time.Hour
 // MaxKeyLen is the maximum length of a key value in bytes.
 const MaxKeyLen = 255
 
+// DefaultMaxKeys is the most keys one DoMany call accepts when
+// Config.MaxKeys is zero.
+const DefaultMaxKeys = 100
+
 // DB is the minimal query interface pgidem needs. Use pgxidem or sqlidem to
 // adapt a driver. For Do it must be bound to an open transaction.
 //
@@ -67,6 +71,10 @@ type Config struct {
 	// duplicates fail fast instead of holding a connection while they wait.
 	// The setting applies only while keys are claimed and is restored after.
 	LockTimeout time.Duration
+	// MaxKeys is the most keys one DoMany call accepts; more is ErrInvalidKey.
+	// Every key stays locked until the transaction ends, so a large batch can
+	// hold many row locks for a long time. Defaults to DefaultMaxKeys.
+	MaxKeys int
 	// Distributed marks the table as a Citus distributed table (see
 	// schema.DistributedSQL). Cleanup then deletes all expired keys in one
 	// statement, because Citus does not support its row-locking subquery.
@@ -108,6 +116,7 @@ type Store struct {
 	secret      []byte
 	accepted    [][]byte
 	lockTimeout string // "" when Config.LockTimeout is zero
+	maxKeys     int
 	distributed bool
 }
 
@@ -125,11 +134,18 @@ func New(cfg Config) (*Store, error) {
 	if cfg.LockTimeout < 0 || (cfg.LockTimeout > 0 && cfg.LockTimeout < time.Millisecond) {
 		return nil, errors.New("pgidem: LockTimeout must be zero or at least 1ms")
 	}
+	if cfg.MaxKeys == 0 {
+		cfg.MaxKeys = DefaultMaxKeys
+	}
+	if cfg.MaxKeys < 1 {
+		return nil, errors.New("pgidem: MaxKeys must not be negative")
+	}
 	stmt, err := store.New(cfg.Table)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...), distributed: cfg.Distributed}
+	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...),
+		maxKeys: cfg.MaxKeys, distributed: cfg.Distributed}
 	for _, sec := range cfg.AcceptedSecrets {
 		s.accepted = append(s.accepted, append([]byte{}, sec...))
 	}
@@ -172,6 +188,9 @@ func (s *Store) Do(ctx context.Context, tx DB, key Key, fn func(ctx context.Cont
 func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
 	if len(keys) == 0 {
 		return nil, ErrInvalidKey
+	}
+	if len(keys) > s.maxKeys {
+		return nil, fmt.Errorf("%w: %d keys, at most %d allowed", ErrInvalidKey, len(keys), s.maxKeys)
 	}
 	order := make([]int, len(keys))
 	for i := range keys {
