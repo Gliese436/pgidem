@@ -3,6 +3,7 @@ package pgidem_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -249,6 +250,44 @@ func TestDoInvalidKey(t *testing.T) {
 		if _, err := s.Do(ctx, newFakeDB(), key, nil); !errors.Is(err, pgidem.ErrInvalidKey) {
 			t.Errorf("%q/%q: %v, want ErrInvalidKey", key.Subject, key.Value, err)
 		}
+	}
+}
+
+// #16: DoMany refuses batches over MaxKeys before touching the database.
+func TestDoManyMaxKeys(t *testing.T) {
+	ctx := context.Background()
+	keys := func(n int) []pgidem.Key {
+		out := make([]pgidem.Key, n)
+		for i := range out {
+			out[i] = pgidem.Key{Subject: "u1", Value: "k" + strconv.Itoa(i)}
+		}
+		return out
+	}
+	responses := func(n int) func(context.Context) ([]pgidem.Response, error) {
+		return func(context.Context) ([]pgidem.Response, error) { return make([]pgidem.Response, n), nil }
+	}
+
+	def := newStore(t)
+	if _, err := def.DoMany(ctx, newFakeDB(), keys(pgidem.DefaultMaxKeys), responses(pgidem.DefaultMaxKeys)); err != nil {
+		t.Fatalf("DefaultMaxKeys keys: %v", err)
+	}
+	db := newFakeDB()
+	if _, err := def.DoMany(ctx, db, keys(pgidem.DefaultMaxKeys+1), responses(pgidem.DefaultMaxKeys+1)); !errors.Is(err, pgidem.ErrInvalidKey) {
+		t.Fatalf("DefaultMaxKeys+1 keys: %v, want ErrInvalidKey", err)
+	}
+	if len(db.rows) != 0 {
+		t.Fatalf("%d keys claimed by a rejected batch", len(db.rows))
+	}
+
+	small, err := pgidem.New(pgidem.Config{MaxKeys: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := small.DoMany(ctx, newFakeDB(), keys(3), responses(3)); !errors.Is(err, pgidem.ErrInvalidKey) {
+		t.Fatalf("MaxKeys 2, 3 keys: %v, want ErrInvalidKey", err)
+	}
+	if _, err := pgidem.New(pgidem.Config{MaxKeys: -1}); err == nil {
+		t.Fatal("negative MaxKeys accepted")
 	}
 }
 

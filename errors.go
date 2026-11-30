@@ -12,7 +12,7 @@ var (
 	ErrConflict = errors.New("pgidem: idempotency key reused with a different request")
 
 	// ErrInvalidKey is returned when a key or subject is empty or malformed,
-	// or when DoMany receives the same key twice.
+	// or when DoMany receives the same key twice or more than Config.MaxKeys.
 	// HTTP APIs usually map it to 400 Bad Request.
 	ErrInvalidKey = errors.New("pgidem: invalid idempotency key")
 
