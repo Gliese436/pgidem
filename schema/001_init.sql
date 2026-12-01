@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS {{table}} (
     request_hash bytea       NOT NULL,
     status       integer,
     response     bytea,
+    headers      jsonb,
     created_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
     expires_at   timestamptz NOT NULL,
     PRIMARY KEY (subject, key),

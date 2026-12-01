@@ -110,8 +110,9 @@ type Key struct {
 
 // Response is what the operation produced and what a retry will replay.
 type Response struct {
-	Status int
-	Body   []byte
+	Status  int
+	Body    []byte
+	Headers map[string][]string
 }
 
 // Result is the response returned by Do.
