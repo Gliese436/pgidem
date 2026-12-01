@@ -25,11 +25,11 @@ type Tx interface {
 
 // Config configures the HTTP idempotency middleware.
 type Config struct {
-	Store       *pgidem.Store
-	BeginTx     func(ctx context.Context) (Tx, error)
-	Subject     func(r *http.Request) (string, error)
-	Header      string
-	OnError     func(w http.ResponseWriter, r *http.Request, err error)
+	Store   *pgidem.Store
+	BeginTx func(ctx context.Context) (Tx, error)
+	Subject func(r *http.Request) (string, error)
+	Header  string
+	OnError func(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // Middleware wraps an http.Handler with idempotency handling.
@@ -114,5 +114,5 @@ type responseRecorder struct {
 }
 
 func (r *responseRecorder) Header() http.Header         { return r.header }
-func (r *responseRecorder) WriteHeader(status int)    { r.status = status }
+func (r *responseRecorder) WriteHeader(status int)      { r.status = status }
 func (r *responseRecorder) Write(b []byte) (int, error) { return r.body.Write(b) }
