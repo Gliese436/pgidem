@@ -93,6 +93,9 @@ type Config struct {
 	Distributed bool
 	// Hooks receives lifecycle events for metrics or logging.
 	Hooks Hooks
+	// MaxResponseBytes bounds the size of Response.Body in bytes. Zero means
+	// no limit. If exceeded, Do returns ErrResponseTooLarge.
+	MaxResponseBytes int
 }
 
 // Hooks receives lifecycle events from a Store for metrics or logging.
@@ -137,14 +140,15 @@ type Result struct {
 
 // Store runs idempotent operations against one table.
 type Store struct {
-	stmt        store.Statements
-	ttl         time.Duration
-	secret      []byte
-	accepted    [][]byte
-	lockTimeout string // "" when Config.LockTimeout is zero
-	maxKeys     int
-	distributed bool
-	hooks       Hooks
+	stmt             store.Statements
+	ttl              time.Duration
+	secret           []byte
+	accepted         [][]byte
+	lockTimeout      string // "" when Config.LockTimeout is zero
+	maxKeys          int
+	maxResponseBytes int
+	distributed      bool
+	hooks            Hooks
 }
 
 // New validates cfg and returns a Store.
@@ -175,7 +179,7 @@ func New(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...),
-		maxKeys: cfg.MaxKeys, distributed: cfg.Distributed, hooks: cfg.Hooks}
+		maxKeys: cfg.MaxKeys, maxResponseBytes: cfg.MaxResponseBytes, distributed: cfg.Distributed, hooks: cfg.Hooks}
 	for _, sec := range cfg.AcceptedSecrets {
 		s.accepted = append(s.accepted, append([]byte{}, sec...))
 	}
