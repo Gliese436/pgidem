@@ -34,6 +34,9 @@ var (
 	// ErrNoRows must be returned by Row.Scan when the query produced no row.
 	// Adapters translate their driver's own "no rows" error into this value.
 	ErrNoRows = errors.New("pgidem: no rows in result set")
+
+	// ErrResponseTooLarge is returned when a response body exceeds Config.MaxResponseBytes.
+	ErrResponseTooLarge = errors.New("pgidem: response body exceeds MaxResponseBytes")
 )
 
 // sqlStater is implemented by driver errors that carry a SQLSTATE code,

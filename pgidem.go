@@ -91,6 +91,9 @@ type Config struct {
 	// schema.DistributedSQL). Cleanup then uses a statement Citus supports;
 	// see Cleanup for how it differs.
 	Distributed bool
+	// MaxResponseBytes bounds the size of Response.Body in bytes. Zero means
+	// no limit. If exceeded, Do returns ErrResponseTooLarge.
+	MaxResponseBytes int
 }
 
 // Key identifies one idempotent request.
@@ -123,13 +126,14 @@ type Result struct {
 
 // Store runs idempotent operations against one table.
 type Store struct {
-	stmt        store.Statements
-	ttl         time.Duration
-	secret      []byte
-	accepted    [][]byte
-	lockTimeout string // "" when Config.LockTimeout is zero
-	maxKeys     int
-	distributed bool
+	stmt             store.Statements
+	ttl              time.Duration
+	secret           []byte
+	accepted         [][]byte
+	lockTimeout      string // "" when Config.LockTimeout is zero
+	maxKeys          int
+	maxResponseBytes int
+	distributed      bool
 }
 
 // New validates cfg and returns a Store.
@@ -152,12 +156,15 @@ func New(cfg Config) (*Store, error) {
 	if cfg.MaxKeys < 1 {
 		return nil, errors.New("pgidem: MaxKeys must not be negative")
 	}
+	if cfg.MaxResponseBytes < 0 {
+		return nil, errors.New("pgidem: MaxResponseBytes must not be negative")
+	}
 	stmt, err := store.New(cfg.Table)
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...),
-		maxKeys: cfg.MaxKeys, distributed: cfg.Distributed}
+		maxKeys: cfg.MaxKeys, maxResponseBytes: cfg.MaxResponseBytes, distributed: cfg.Distributed}
 	for _, sec := range cfg.AcceptedSecrets {
 		s.accepted = append(s.accepted, append([]byte{}, sec...))
 	}
@@ -298,6 +305,9 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		// truncated and replayed wrong.
 		if resp.Status < math.MinInt32 || resp.Status > math.MaxInt32 {
 			return nil, fmt.Errorf("pgidem: operation returned status %d, outside the range of a 32-bit integer", resp.Status)
+		}
+		if s.maxResponseBytes > 0 && len(resp.Body) > s.maxResponseBytes {
+			return nil, ErrResponseTooLarge
 		}
 	}
 	for i, resp := range resps {
