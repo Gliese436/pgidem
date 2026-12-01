@@ -166,6 +166,9 @@ func New(cfg Config) (*Store, error) {
 	if cfg.MaxKeys < 1 {
 		return nil, errors.New("pgidem: MaxKeys must not be negative")
 	}
+	if cfg.MaxResponseBytes < 0 {
+		return nil, errors.New("pgidem: MaxResponseBytes must not be negative")
+	}
 	stmt, err := store.New(cfg.Table)
 	if err != nil {
 		return nil, err
@@ -326,6 +329,9 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		// truncated and replayed wrong.
 		if resp.Status < math.MinInt32 || resp.Status > math.MaxInt32 {
 			return nil, fmt.Errorf("pgidem: operation returned status %d, outside the range of a 32-bit integer", resp.Status)
+		}
+		if s.maxResponseBytes > 0 && len(resp.Body) > s.maxResponseBytes {
+			return nil, ErrResponseTooLarge
 		}
 	}
 	for i, resp := range resps {
