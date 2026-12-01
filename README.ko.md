@@ -103,6 +103,7 @@ status, err := store.Inspect(ctx, pgxidem.DB(pool), userID, keyVal)
 ## 문서
 
 - [설계 문서](docs/design.ko.md) ([English](docs/design.md))
+- [운영 가이드](docs/operations.ko.md) ([English](docs/operations.md))
 - [시나리오](docs/scenarios.ko.md) ([English](docs/scenarios.md))
 - [net/http 예제](examples/nethttp/README.ko.md) ([English](examples/nethttp/README.md))
 - [Fiber v2 예제](examples/fiber/README.ko.md) ([English](examples/fiber/README.md))
