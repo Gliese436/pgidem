@@ -63,16 +63,17 @@ func New(table string) (Statements, error) {
 		Claim: `INSERT INTO ` + t + ` AS k (subject, key, request_hash, created_at, expires_at)
 VALUES ($1, $2, $3, statement_timestamp(), statement_timestamp() + $4::bigint * interval '1 millisecond')
 ON CONFLICT (subject, key) DO UPDATE
-SET request_hash = excluded.request_hash, status = NULL, response = NULL,
+SET request_hash = excluded.request_hash, status = NULL, response = NULL, headers = NULL,
     created_at = excluded.created_at, expires_at = excluded.expires_at
 WHERE k.expires_at <= excluded.created_at
-RETURNING request_hash, status, response`,
+RETURNING request_hash, status, response, headers`,
 
-		Load: `SELECT request_hash, status, response FROM ` + t + `
+		Load: `SELECT request_hash, status, response, headers FROM ` + t + `
 WHERE subject = $1 AND key = $2`,
 
 		Save: `UPDATE ` + t + ` SET status = $3, response = $4,
-    expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond'
+    expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond',
+    headers = $6
 WHERE subject = $1 AND key = $2`,
 
 		ClaimMany: `WITH claimed AS (

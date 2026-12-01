@@ -57,6 +57,9 @@ func (m *unitMockDB) QueryRow(_ context.Context, query string, args ...any) Row 
 			*(dest[1].(**int32)) = nil
 			*(dest[2].(*[]byte)) = nil
 		}
+		if len(dest) > 3 {
+			*(dest[3].(*[]byte)) = nil
+		}
 		return nil
 	}}
 }

@@ -308,7 +308,11 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 	switch completed {
 	case len(keys):
 		for i, r := range rows {
-			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body}, Replayed: true}
+			var hdrs map[string][]string
+			if len(r.headers) > 0 {
+				_ = json.Unmarshal(r.headers, &hdrs)
+			}
+			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body, Headers: hdrs}, Replayed: true}
 		}
 		if s.hooks.OnHit != nil {
 			s.hooks.OnHit(ctx, keys[0].Scope)
@@ -366,7 +370,15 @@ func (s *Store) saveAll(ctx context.Context, tx DB, keys []Key, order []int, res
 	if !s.batched(len(keys)) {
 		for _, i := range order {
 			r := results[i]
-			if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(r.Status), r.Body, s.ttl.Milliseconds()); err != nil {
+			var hdrJSON []byte
+			if len(r.Headers) > 0 {
+				var err error
+				hdrJSON, err = json.Marshal(r.Headers)
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(r.Status), r.Body, s.ttl.Milliseconds(), hdrJSON); err != nil {
 				return classify("save response", err)
 			}
 		}
@@ -402,6 +414,7 @@ type row struct {
 	want, stored []byte
 	status       *int32
 	body         []byte
+	headers      []byte
 }
 
 // matches reports whether the stored fingerprint was made from key's request
@@ -571,13 +584,13 @@ func (s *Store) claim(ctx context.Context, tx DB, key Key, r *row) error {
 	// statements if it expired in that instant.
 	for range 2 {
 		err = tx.QueryRow(ctx, s.stmt.Claim, key.Subject, key.Value, r.want, s.ttl.Milliseconds()).
-			Scan(&r.stored, &r.status, &r.body)
+			Scan(&r.stored, &r.status, &r.body, &r.headers)
 		if !errors.Is(err, ErrNoRows) {
 			break
 		}
 		// An unexpired key exists. The claim statement waited for its lock;
 		// a new statement sees the committed row.
-		err = tx.QueryRow(ctx, s.stmt.Load, key.Subject, key.Value).Scan(&r.stored, &r.status, &r.body)
+		err = tx.QueryRow(ctx, s.stmt.Load, key.Subject, key.Value).Scan(&r.stored, &r.status, &r.body, &r.headers)
 		if !errors.Is(err, ErrNoRows) {
 			break
 		}
