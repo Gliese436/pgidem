@@ -33,6 +33,7 @@ jobs:
         run: |
           go vet ./...
           (cd fiberidem && go vet ./...)
+          (cd fiberv3idem && go vet ./...)
       - name: build examples
         run: |
           go build ./examples/nethttp
@@ -78,6 +79,7 @@ jobs:
         run: |
           go test -race -count=3 ./...
           (cd fiberidem && go test -race -count=3 ./...)
+          (cd fiberv3idem && go test -race -count=3 ./...)
 
   citus:
     runs-on: ubuntu-latest
