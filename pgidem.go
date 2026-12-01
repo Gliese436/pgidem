@@ -612,6 +612,27 @@ func (s *Store) Cleanup(ctx context.Context, db DB, limit int) (int64, error) {
 	return n, nil
 }
 
+// RunCleanup periodically calls Cleanup every interval with batchSize until ctx
+// is canceled. If onError is non-nil, it is called whenever Cleanup returns an
+// error.
+func (s *Store) RunCleanup(ctx context.Context, db DB, interval time.Duration, batchSize int, onError func(error)) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := s.Cleanup(ctx, db, batchSize); err != nil && onError != nil {
+				onError(err)
+			}
+		}
+	}
+}
+
 // ErrNoTable is returned by Check when the configured table does not exist.
 var ErrNoTable = errors.New("pgidem: table does not exist")
 
