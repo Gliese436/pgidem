@@ -639,31 +639,39 @@ func (s *Store) RunCleanup(ctx context.Context, db DB, interval time.Duration, b
 	}
 }
 
-// RunCleanupWithJitter periodically calls Cleanup every interval plus a random
-// jitter in [0, jitter) until ctx is canceled.
-func (s *Store) RunCleanupWithJitter(ctx context.Context, db DB, interval, jitter time.Duration, batchSize int, onError func(error)) {
-	if interval <= 0 {
-		interval = time.Minute
+// KeyStatus describes the current stored state of an idempotency key.
+type KeyStatus struct {
+	Exists    bool
+	Completed bool
+	Status    int
+	Body      []byte
+}
+
+// Inspect returns the current stored state of (subject, key) without
+// modifying or claiming it.
+func (s *Store) Inspect(ctx context.Context, db DB, subject, key string) (KeyStatus, error) {
+	if subject == "" || key == "" {
+		return KeyStatus{}, ErrInvalidKey
 	}
-	if jitter < 0 {
-		jitter = 0
+	var stored []byte
+	var status *int32
+	var body []byte
+	err := db.QueryRow(ctx, s.stmt.Load, subject, key).Scan(&stored, &status, &body)
+	if errors.Is(err, ErrNoRows) {
+		return KeyStatus{Exists: false}, nil
 	}
-	for {
-		wait := interval
-		if jitter > 0 {
-			wait += time.Duration(rand.Int64N(int64(jitter)))
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-			if _, err := s.Cleanup(ctx, db, batchSize); err != nil && onError != nil {
-				onError(err)
-			}
-		}
+	if err != nil {
+		return KeyStatus{}, classify("inspect key", err)
 	}
+	if status == nil {
+		return KeyStatus{Exists: true, Completed: false}, nil
+	}
+	return KeyStatus{
+		Exists:    true,
+		Completed: true,
+		Status:    int(*status),
+		Body:      body,
+	}, nil
 }
 
 // ErrNoTable is returned by Check when the configured table does not exist.
