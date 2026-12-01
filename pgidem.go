@@ -91,9 +91,19 @@ type Config struct {
 	// schema.DistributedSQL). Cleanup then uses a statement Citus supports;
 	// see Cleanup for how it differs.
 	Distributed bool
-	// MaxResponseBytes bounds the size of Response.Body in bytes. Zero means
-	// no limit. If exceeded, Do returns ErrResponseTooLarge.
-	MaxResponseBytes int
+	// Hooks receives lifecycle events for metrics or logging.
+	Hooks Hooks
+}
+
+// Hooks receives lifecycle events from a Store for metrics or logging.
+// Any nil callback is ignored.
+type Hooks struct {
+	OnHit        func(ctx context.Context, scope string)
+	OnMiss       func(ctx context.Context, scope string)
+	OnConflict   func(ctx context.Context, scope string)
+	OnInProgress func(ctx context.Context, scope string)
+	OnRetry      func(ctx context.Context, scope string)
+	OnCleanup    func(ctx context.Context, deleted int64)
 }
 
 // Key identifies one idempotent request.
@@ -126,14 +136,14 @@ type Result struct {
 
 // Store runs idempotent operations against one table.
 type Store struct {
-	stmt             store.Statements
-	ttl              time.Duration
-	secret           []byte
-	accepted         [][]byte
-	lockTimeout      string // "" when Config.LockTimeout is zero
-	maxKeys          int
-	maxResponseBytes int
-	distributed      bool
+	stmt        store.Statements
+	ttl         time.Duration
+	secret      []byte
+	accepted    [][]byte
+	lockTimeout string // "" when Config.LockTimeout is zero
+	maxKeys     int
+	distributed bool
+	hooks       Hooks
 }
 
 // New validates cfg and returns a Store.
@@ -164,7 +174,7 @@ func New(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...),
-		maxKeys: cfg.MaxKeys, maxResponseBytes: cfg.MaxResponseBytes, distributed: cfg.Distributed}
+		maxKeys: cfg.MaxKeys, distributed: cfg.Distributed, hooks: cfg.Hooks}
 	for _, sec := range cfg.AcceptedSecrets {
 		s.accepted = append(s.accepted, append([]byte{}, sec...))
 	}
@@ -270,11 +280,19 @@ const savepoint = "pgidem_do"
 func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
 	rows := make([]row, len(keys))
 	if err := s.claimAll(ctx, tx, keys, order, rows); err != nil {
+		if errors.Is(err, ErrInProgress) && s.hooks.OnInProgress != nil {
+			s.hooks.OnInProgress(ctx, keys[0].Scope)
+		} else if errors.Is(err, ErrRetry) && s.hooks.OnRetry != nil {
+			s.hooks.OnRetry(ctx, keys[0].Scope)
+		}
 		return nil, err
 	}
 	completed := 0
 	for i := range rows {
 		if !s.matches(keys[i], rows[i]) {
+			if s.hooks.OnConflict != nil {
+				s.hooks.OnConflict(ctx, keys[i].Scope)
+			}
 			return nil, ErrConflict
 		}
 		if rows[i].status != nil {
@@ -287,9 +305,15 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		for i, r := range rows {
 			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body}, Replayed: true}
 		}
+		if s.hooks.OnHit != nil {
+			s.hooks.OnHit(ctx, keys[0].Scope)
+		}
 		return results, nil
 	case 0:
 	default:
+		if s.hooks.OnConflict != nil {
+			s.hooks.OnConflict(ctx, keys[0].Scope)
+		}
 		return nil, ErrConflict
 	}
 
@@ -319,6 +343,9 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 	}
 	if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
 		return nil, err
+	}
+	if s.hooks.OnMiss != nil {
+		s.hooks.OnMiss(ctx, keys[0].Scope)
 	}
 	return results, nil
 }
