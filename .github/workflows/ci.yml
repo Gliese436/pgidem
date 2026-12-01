@@ -30,7 +30,9 @@ jobs:
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
       - name: go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          (cd fiberidem && go vet ./...)
       - name: go mod tidy
         run: |
           go mod tidy
@@ -69,7 +71,9 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
       - name: go test -race
-        run: go test -race -count=3 ./...
+        run: |
+          go test -race -count=3 ./...
+          (cd fiberidem && go test -race -count=3 ./...)
 
   citus:
     runs-on: ubuntu-latest
