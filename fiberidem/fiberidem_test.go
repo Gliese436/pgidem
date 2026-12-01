@@ -64,6 +64,9 @@ func (t *mockTx) QueryRow(_ context.Context, query string, args ...any) pgidem.R
 			*(dest[1].(**int32)) = nil
 			*(dest[2].(*[]byte)) = nil
 		}
+		if len(dest) > 3 {
+			*(dest[3].(*[]byte)) = nil
+		}
 		return nil
 	}}
 }
