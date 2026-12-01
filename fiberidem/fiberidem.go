@@ -1,0 +1,95 @@
+// Package fiberidem provides a Fiber middleware adapter for pgidem.
+// Keeping this in a separate Go module ensures the core pgidem module remains
+// free of Fiber dependencies.
+package fiberidem
+
+import (
+	"context"
+	"errors"
+
+	"github.com/Gliese436/pgidem"
+	"github.com/gofiber/fiber/v2"
+)
+
+// DefaultHeader is the HTTP header used for the idempotency key.
+const DefaultHeader = "Idempotency-Key"
+
+// Tx represents a database transaction that can be committed or rolled back.
+type Tx interface {
+	pgidem.DB
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
+
+// Config configures the Fiber idempotency middleware.
+type Config struct {
+	Store   *pgidem.Store
+	BeginTx func(ctx context.Context) (Tx, error)
+	Subject func(c *fiber.Ctx) (string, error)
+	Header  string
+	OnError func(c *fiber.Ctx, err error) error
+}
+
+// Middleware returns a Fiber middleware handler with idempotency handling.
+func Middleware(cfg Config) fiber.Handler {
+	header := cfg.Header
+	if header == "" {
+		header = DefaultHeader
+	}
+	return func(c *fiber.Ctx) error {
+		keyVal := c.Get(header)
+		if keyVal == "" {
+			return c.Next()
+		}
+		subject, err := cfg.Subject(c)
+		if err != nil {
+			return writeError(c, cfg.OnError, err, fiber.StatusUnauthorized)
+		}
+
+		ctx := c.UserContext()
+		tx, err := cfg.BeginTx(ctx)
+		if err != nil {
+			return writeError(c, cfg.OnError, err, fiber.StatusInternalServerError)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		key := pgidem.Key{
+			Subject: subject,
+			Value:   keyVal,
+			Scope:   c.Method() + " " + c.Path(),
+			Request: c.Body(),
+		}
+		res, err := cfg.Store.Do(ctx, tx, key, func(ctx context.Context) (pgidem.Response, error) {
+			c.SetUserContext(ctx)
+			if err := c.Next(); err != nil {
+				return pgidem.Response{}, err
+			}
+			body := append([]byte(nil), c.Response().Body()...)
+			return pgidem.Response{
+				Status: c.Response().StatusCode(),
+				Body:   body,
+			}, nil
+		})
+		if err != nil {
+			status := fiber.StatusInternalServerError
+			switch {
+			case errors.Is(err, pgidem.ErrInvalidKey):
+				status = fiber.StatusBadRequest
+			case errors.Is(err, pgidem.ErrConflict), errors.Is(err, pgidem.ErrInProgress):
+				status = fiber.StatusConflict
+			}
+			return writeError(c, cfg.OnError, err, status)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return writeError(c, cfg.OnError, err, fiber.StatusInternalServerError)
+		}
+		return c.Status(res.Status).Send(res.Body)
+	}
+}
+
+func writeError(c *fiber.Ctx, onErr func(*fiber.Ctx, error) error, err error, status int) error {
+	if onErr != nil {
+		return onErr(c, err)
+	}
+	return c.Status(status).SendString(err.Error())
+}
