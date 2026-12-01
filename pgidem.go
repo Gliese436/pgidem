@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -631,6 +632,33 @@ func (s *Store) RunCleanup(ctx context.Context, db DB, interval time.Duration, b
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if _, err := s.Cleanup(ctx, db, batchSize); err != nil && onError != nil {
+				onError(err)
+			}
+		}
+	}
+}
+
+// RunCleanupWithJitter periodically calls Cleanup every interval plus a random
+// jitter in [0, jitter) until ctx is canceled.
+func (s *Store) RunCleanupWithJitter(ctx context.Context, db DB, interval, jitter time.Duration, batchSize int, onError func(error)) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	if jitter < 0 {
+		jitter = 0
+	}
+	for {
+		wait := interval
+		if jitter > 0 {
+			wait += time.Duration(rand.Int64N(int64(jitter)))
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 			if _, err := s.Cleanup(ctx, db, batchSize); err != nil && onError != nil {
 				onError(err)
 			}
