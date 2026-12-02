@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/Gliese436/pgidem"
 )
@@ -61,8 +62,8 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if len(keyVal) > maxKeyLen {
-				http.Error(w, "idempotency key too long", http.StatusBadRequest)
+			if len(keyVal) > maxKeyLen || !isValidKey(keyVal) {
+				http.Error(w, "invalid idempotency key", http.StatusBadRequest)
 				return
 			}
 			subject, err := cfg.Subject(r)
@@ -94,13 +95,20 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			key := pgidem.Key{
 				Subject: subject,
 				Value:   keyVal,
-				Scope:   r.Method + " " + r.URL.Path,
+				Scope:   r.Method + " " + r.URL.RequestURI(),
 				Request: reqBody,
 			}
 			res, err := cfg.Store.Do(r.Context(), tx, key, func(ctx context.Context) (pgidem.Response, error) {
 				rec := &responseRecorder{header: make(http.Header), status: http.StatusOK}
 				next.ServeHTTP(rec, r.WithContext(ctx))
-				return pgidem.Response{Status: rec.status, Body: rec.body.Bytes()}, nil
+				headers := make(map[string][]string)
+				for k, vals := range rec.header {
+					lk := strings.ToLower(k)
+					if len(vals) > 0 && !isFilteredHeader(lk) {
+						headers[lk] = append([]string(nil), vals...)
+					}
+				}
+				return pgidem.Response{Status: rec.status, Body: rec.body.Bytes(), Headers: headers}, nil
 			})
 			if err != nil {
 				status := http.StatusInternalServerError
@@ -117,6 +125,11 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				writeError(w, r, cfg.OnError, err, http.StatusInternalServerError)
 				return
 			}
+			for k, vals := range res.Headers {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
 			w.WriteHeader(res.Status)
 			_, _ = w.Write(res.Body)
 		})
@@ -129,6 +142,28 @@ func writeError(w http.ResponseWriter, r *http.Request, onErr func(http.Response
 		return
 	}
 	http.Error(w, err.Error(), status)
+}
+
+func isValidKey(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isFilteredHeader(lowerName string) bool {
+	switch lowerName {
+	case "set-cookie", "connection", "keep-alive", "proxy-authenticate",
+		"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade":
+		return true
+	default:
+		return false
+	}
 }
 
 type responseRecorder struct {
