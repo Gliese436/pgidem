@@ -6,6 +6,7 @@ package fiberidem
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/Gliese436/pgidem"
 	"github.com/gofiber/fiber/v2"
@@ -49,8 +50,8 @@ func Middleware(cfg Config) fiber.Handler {
 		if keyVal == "" {
 			return c.Next()
 		}
-		if len(keyVal) > maxKeyLen {
-			return c.Status(fiber.StatusBadRequest).SendString("idempotency key too long")
+		if len(keyVal) > maxKeyLen || !isValidKey(keyVal) {
+			return c.Status(fiber.StatusBadRequest).SendString("invalid idempotency key")
 		}
 		subject, err := cfg.Subject(c)
 		if err != nil {
@@ -67,7 +68,7 @@ func Middleware(cfg Config) fiber.Handler {
 		key := pgidem.Key{
 			Subject: subject,
 			Value:   keyVal,
-			Scope:   c.Method() + " " + c.Path(),
+			Scope:   c.Method() + " " + c.OriginalURL(),
 			Request: c.Body(),
 		}
 		res, err := cfg.Store.Do(ctx, tx, key, func(ctx context.Context) (pgidem.Response, error) {
@@ -75,10 +76,18 @@ func Middleware(cfg Config) fiber.Handler {
 			if err := c.Next(); err != nil {
 				return pgidem.Response{}, err
 			}
+			headers := make(map[string][]string)
+			c.Response().Header.VisitAll(func(k, v []byte) {
+				lk := strings.ToLower(string(k))
+				if !isFilteredHeader(lk) {
+					headers[lk] = append(headers[lk], string(v))
+				}
+			})
 			body := append([]byte(nil), c.Response().Body()...)
 			return pgidem.Response{
-				Status: c.Response().StatusCode(),
-				Body:   body,
+				Status:  c.Response().StatusCode(),
+				Body:    body,
+				Headers: headers,
 			}, nil
 		})
 		if err != nil {
@@ -94,7 +103,34 @@ func Middleware(cfg Config) fiber.Handler {
 		if err := tx.Commit(ctx); err != nil {
 			return writeError(c, cfg.OnError, err, fiber.StatusInternalServerError)
 		}
+		for k, vals := range res.Headers {
+			for _, v := range vals {
+				c.Set(k, v)
+			}
+		}
 		return c.Status(res.Status).Send(res.Body)
+	}
+}
+
+func isValidKey(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isFilteredHeader(lowerName string) bool {
+	switch lowerName {
+	case "set-cookie", "connection", "keep-alive", "proxy-authenticate",
+		"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade":
+		return true
+	default:
+		return false
 	}
 }
 

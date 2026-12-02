@@ -30,6 +30,18 @@ type Config struct {
 	MaxKeyLength int
 }
 
+func isValidKey(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func isFilteredHeader(lowerName string) bool {
 	switch lowerName {
 	case "set-cookie", "connection", "keep-alive", "proxy-authenticate",
@@ -51,8 +63,8 @@ func Middleware(cfg Config) fiber.Handler {
 		if idemKey == "" {
 			return c.Next()
 		}
-		if len(idemKey) > maxKeyLen {
-			return c.Status(http.StatusBadRequest).SendString("idempotency key too long")
+		if len(idemKey) > maxKeyLen || !isValidKey(idemKey) {
+			return c.Status(http.StatusBadRequest).SendString("invalid idempotency key")
 		}
 
 		ctx := c.Context()
@@ -70,7 +82,7 @@ func Middleware(cfg Config) fiber.Handler {
 		key := pgidem.Key{
 			Subject: subject,
 			Value:   idemKey,
-			Scope:   c.Method() + " " + c.Path(),
+			Scope:   c.Method() + " " + c.OriginalURL(),
 			Request: c.Body(),
 		}
 
