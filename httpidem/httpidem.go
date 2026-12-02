@@ -16,6 +16,12 @@ import (
 // DefaultHeader is the HTTP header used for the idempotency key.
 const DefaultHeader = "Idempotency-Key"
 
+// DefaultMaxKeyLength is the default maximum length of an idempotency key header.
+const DefaultMaxKeyLength = 256
+
+// DefaultMaxRequestBytes is the default maximum request body size read for hashing (10 MiB).
+const DefaultMaxRequestBytes int64 = 10 << 20
+
 // Tx represents a database transaction that can be committed or rolled back.
 type Tx interface {
 	pgidem.DB
@@ -25,11 +31,13 @@ type Tx interface {
 
 // Config configures the HTTP idempotency middleware.
 type Config struct {
-	Store   *pgidem.Store
-	BeginTx func(ctx context.Context) (Tx, error)
-	Subject func(r *http.Request) (string, error)
-	Header  string
-	OnError func(w http.ResponseWriter, r *http.Request, err error)
+	Store           *pgidem.Store
+	BeginTx         func(ctx context.Context) (Tx, error)
+	Subject         func(r *http.Request) (string, error)
+	Header          string
+	MaxKeyLength    int
+	MaxRequestBytes int64
+	OnError         func(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // Middleware wraps an http.Handler with idempotency handling.
@@ -38,11 +46,23 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 	if header == "" {
 		header = DefaultHeader
 	}
+	maxKeyLen := cfg.MaxKeyLength
+	if maxKeyLen <= 0 {
+		maxKeyLen = DefaultMaxKeyLength
+	}
+	maxReqBytes := cfg.MaxRequestBytes
+	if maxReqBytes <= 0 {
+		maxReqBytes = DefaultMaxRequestBytes
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			keyVal := r.Header.Get(header)
 			if keyVal == "" {
 				next.ServeHTTP(w, r)
+				return
+			}
+			if len(keyVal) > maxKeyLen {
+				http.Error(w, "idempotency key too long", http.StatusBadRequest)
 				return
 			}
 			subject, err := cfg.Subject(r)
@@ -52,9 +72,13 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			}
 			var reqBody []byte
 			if r.Body != nil {
-				reqBody, err = io.ReadAll(r.Body)
+				reqBody, err = io.ReadAll(io.LimitReader(r.Body, maxReqBytes+1))
 				if err != nil {
 					writeError(w, r, cfg.OnError, err, http.StatusBadRequest)
+					return
+				}
+				if int64(len(reqBody)) > maxReqBytes {
+					http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 					return
 				}
 				r.Body = io.NopCloser(bytes.NewReader(reqBody))

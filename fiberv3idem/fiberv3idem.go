@@ -19,19 +19,40 @@ type Tx interface {
 	Rollback(ctx context.Context) error
 }
 
+// DefaultMaxKeyLength is the default maximum length of an idempotency key header.
+const DefaultMaxKeyLength = 256
+
 // Config configures the Fiber v3 idempotency middleware.
 type Config struct {
-	Store   *pgidem.Store
-	BeginTx func(ctx context.Context) (Tx, error)
-	Subject func(c fiber.Ctx) (string, error)
+	Store        *pgidem.Store
+	BeginTx      func(ctx context.Context) (Tx, error)
+	Subject      func(c fiber.Ctx) (string, error)
+	MaxKeyLength int
+}
+
+func isFilteredHeader(lowerName string) bool {
+	switch lowerName {
+	case "set-cookie", "connection", "keep-alive", "proxy-authenticate",
+		"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade":
+		return true
+	default:
+		return false
+	}
 }
 
 // Middleware returns a Fiber v3 middleware that enforces idempotency using pgidem.
 func Middleware(cfg Config) fiber.Handler {
+	maxKeyLen := cfg.MaxKeyLength
+	if maxKeyLen <= 0 {
+		maxKeyLen = DefaultMaxKeyLength
+	}
 	return func(c fiber.Ctx) error {
 		idemKey := c.Get("Idempotency-Key")
 		if idemKey == "" {
 			return c.Next()
+		}
+		if len(idemKey) > maxKeyLen {
+			return c.Status(http.StatusBadRequest).SendString("idempotency key too long")
 		}
 
 		ctx := c.Context()
@@ -59,8 +80,9 @@ func Middleware(cfg Config) fiber.Handler {
 			}
 			headers := make(map[string][]string)
 			for k, vals := range c.GetRespHeaders() {
-				if len(vals) > 0 {
-					headers[strings.ToLower(k)] = append([]string(nil), vals...)
+				lk := strings.ToLower(k)
+				if len(vals) > 0 && !isFilteredHeader(lk) {
+					headers[lk] = append([]string(nil), vals...)
 				}
 			}
 			return pgidem.Response{

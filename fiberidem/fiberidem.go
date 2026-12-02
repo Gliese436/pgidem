@@ -14,6 +14,9 @@ import (
 // DefaultHeader is the HTTP header used for the idempotency key.
 const DefaultHeader = "Idempotency-Key"
 
+// DefaultMaxKeyLength is the default maximum length of an idempotency key header.
+const DefaultMaxKeyLength = 256
+
 // Tx represents a database transaction that can be committed or rolled back.
 type Tx interface {
 	pgidem.DB
@@ -23,11 +26,12 @@ type Tx interface {
 
 // Config configures the Fiber idempotency middleware.
 type Config struct {
-	Store   *pgidem.Store
-	BeginTx func(ctx context.Context) (Tx, error)
-	Subject func(c *fiber.Ctx) (string, error)
-	Header  string
-	OnError func(c *fiber.Ctx, err error) error
+	Store        *pgidem.Store
+	BeginTx      func(ctx context.Context) (Tx, error)
+	Subject      func(c *fiber.Ctx) (string, error)
+	Header       string
+	MaxKeyLength int
+	OnError      func(c *fiber.Ctx, err error) error
 }
 
 // Middleware returns a Fiber middleware handler with idempotency handling.
@@ -36,10 +40,17 @@ func Middleware(cfg Config) fiber.Handler {
 	if header == "" {
 		header = DefaultHeader
 	}
+	maxKeyLen := cfg.MaxKeyLength
+	if maxKeyLen <= 0 {
+		maxKeyLen = DefaultMaxKeyLength
+	}
 	return func(c *fiber.Ctx) error {
 		keyVal := c.Get(header)
 		if keyVal == "" {
 			return c.Next()
+		}
+		if len(keyVal) > maxKeyLen {
+			return c.Status(fiber.StatusBadRequest).SendString("idempotency key too long")
 		}
 		subject, err := cfg.Subject(c)
 		if err != nil {
