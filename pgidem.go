@@ -339,7 +339,7 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		if resp.Status < math.MinInt32 || resp.Status > math.MaxInt32 {
 			return nil, fmt.Errorf("pgidem: operation returned status %d, outside the range of a 32-bit integer", resp.Status)
 		}
-		if s.maxResponseBytes > 0 && len(resp.Body) > s.maxResponseBytes {
+		if s.maxResponseBytes > 0 && responseSize(resp) > s.maxResponseBytes {
 			return nil, ErrResponseTooLarge
 		}
 	}
@@ -733,4 +733,15 @@ func validate(key Key) error {
 		}
 	}
 	return nil
+}
+
+func responseSize(resp Response) int {
+	n := len(resp.Body)
+	for k, vals := range resp.Headers {
+		n += len(k)
+		for _, v := range vals {
+			n += len(v)
+		}
+	}
+	return n
 }
