@@ -28,6 +28,8 @@ type Config struct {
 	BeginTx      func(ctx context.Context) (Tx, error)
 	Subject      func(c fiber.Ctx) (string, error)
 	MaxKeyLength int
+	Header       string
+	OnError      func(c fiber.Ctx, err error) error
 }
 
 func isValidKey(s string) bool {
@@ -58,8 +60,13 @@ func Middleware(cfg Config) fiber.Handler {
 	if maxKeyLen <= 0 {
 		maxKeyLen = DefaultMaxKeyLength
 	}
+	header := cfg.Header
+	if header == "" {
+		header = "Idempotency-Key"
+	}
+	onErr := cfg.OnError
 	return func(c fiber.Ctx) error {
-		idemKey := c.Get("Idempotency-Key")
+		idemKey := c.Get(header)
 		if idemKey == "" {
 			return c.Next()
 		}
@@ -70,11 +77,17 @@ func Middleware(cfg Config) fiber.Handler {
 		ctx := c.Context()
 		subject, err := cfg.Subject(c)
 		if err != nil {
+			if onErr != nil {
+				return onErr(c, err)
+			}
 			return c.Status(http.StatusUnauthorized).SendString(err.Error())
 		}
 
 		tx, err := cfg.BeginTx(ctx)
 		if err != nil {
+			if onErr != nil {
+				return onErr(c, err)
+			}
 			return c.Status(http.StatusInternalServerError).SendString(err.Error())
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
