@@ -732,6 +732,9 @@ func validate(key Key) error {
 			return ErrInvalidKey
 		}
 	}
+	if len(key.Scope) > 1024 {
+		return ErrInvalidKey
+	}
 	return nil
 }
 
