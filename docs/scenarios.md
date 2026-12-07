@@ -28,6 +28,12 @@ and run on a regular table and on a Citus distributed table (see
 | 13 | Two users happen to send the same key value. | Keys are separate per subject; neither sees the other's response. | `TestSubjectsAreIsolated` |
 | 14 | A request fails and its transaction rolls back. | Nothing is left behind; a retry runs again. | `TestFailureIsNotRecorded` |
 | 15 | A key is reused after its TTL. | It is treated as new, even with a different request. `Cleanup` removes expired keys in batches, and never a key that a new request has just taken over. | `TestExpiryAndCleanup`, `TestCitusCleanup` |
+| 16 | A double tap or an automatic resend arrives with a new key, or none, and the same content. | With `Key.Dedup`, a repeat within `Window` replays the first response (`Duplicate` is set). The repeat's own key stores that response, so its retries replay it too. | `TestDedupNewKeyReplays`, `TestDedupWithoutKey` (*unit*) |
+| 17 | Such repeats arrive while the first request is still running. | They wait and replay, as in 11. With `LockTimeout` they get `ErrInProgress`. | `TestDedupConcurrentRepeatsWait` |
+| 18 | The same content is sent again after `Window`. | It runs as a new request. A retry of the first request's key still replays through the key. | `TestDedupWindowExpires` |
+| 19 | The first request fails while a repeat waits. | Neither its key nor its content is recorded; the repeat runs. | `TestDedupRunsAfterRollback`, `TestDedupFailureUndoesBoth` (*unit*) |
+| 20 | The same content comes from another subject or for another scope, or other content arrives. | Not a repeat. A key reused with other content is still `ErrConflict`. | `TestDedupDistinguishes`, `TestDedupKeyFirst` (*unit*) |
+| 21 | The first request is slow, or waited for a lock, and a repeat arrives just after it finishes. | `Window` counts from when the response was saved, so the repeat is still caught. | `TestDedupWindowFromSave` |
 
 ## Not covered by tests
 

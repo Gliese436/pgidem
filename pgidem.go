@@ -122,6 +122,39 @@ type Key struct {
 	// Request is the canonical form of the request (for example, normalized
 	// JSON). Reusing a key with different request bytes is a conflict.
 	Request []byte
+	// Dedup, when set, also treats the request as a repeat of an earlier one
+	// with the same content, even if that one came with a different key.
+	// Only Do accepts it. With Dedup set, Value may be empty.
+	Dedup *Dedup
+}
+
+// Dedup catches repeats that a key cannot: a double tap or an automatic
+// resend for which the client made a new key, or sent none.
+//
+// Two requests are repeats when they have the same Subject, Scope and
+// Content, and the second arrives within Window of the first one's response
+// being saved, or while the first is still in progress. A repeat does not run
+// fn: Do waits for the first request like a retry with the same key would, and
+// returns its response with Replayed and Duplicate set. The repeat's own key,
+// if any, stores that response, so retries of it replay the same answer.
+// Once Window has passed, the same content runs again as a new request.
+//
+// A key is checked before the content: a retry with a completed key replays
+// that key's response, however much time has passed.
+//
+// Content is identified by its fingerprint under Config.Secret. Rotating the
+// secret forgets the requests of the last Window, so a repeat sent across the
+// rotation can run again.
+type Dedup struct {
+	// Content is what makes two requests the same, such as the text of a
+	// chat message. Normalize it first (trim, collapse spaces, fold case...)
+	// if requests that differ only in such details count as repeats.
+	// Nil means Key.Request.
+	Content []byte
+	// Window is how long a completed request catches its repeats, counted
+	// from when its response is saved, so a slow request or one that waited
+	// for a lock still catches them for the full Window. At least 1ms.
+	Window time.Duration
 }
 
 // Response is what the operation produced and what a retry will replay.
@@ -136,6 +169,10 @@ type Result struct {
 	Response
 	// Replayed reports whether the response came from an earlier request.
 	Replayed bool
+	// Duplicate reports that the earlier request was found by Key.Dedup
+	// rather than by the key. A later retry of the same key replays the
+	// response through the key, with Duplicate false.
+	Duplicate bool
 }
 
 // Store runs idempotent operations against one table.
@@ -232,6 +269,9 @@ func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx conte
 		if err := validate(keys[i]); err != nil {
 			return nil, err
 		}
+		if keys[i].Dedup != nil && len(keys) > 1 {
+			return nil, fmt.Errorf("%w: Dedup is only supported with a single key", ErrInvalidKey)
+		}
 		order[i] = i
 	}
 	sort.Slice(order, func(a, b int) bool {
@@ -283,8 +323,8 @@ const savepoint = "pgidem_do"
 
 // run claims the keys, then replays them or runs fn and saves its responses.
 func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
-	rows := make([]row, len(keys))
-	if err := s.claimAll(ctx, tx, keys, order, rows); err != nil {
+	replay, dup, err := s.claimPhase(ctx, tx, keys, order)
+	if err != nil {
 		if errors.Is(err, ErrInProgress) && s.hooks.OnInProgress != nil {
 			s.hooks.OnInProgress(ctx, keys[0].Scope)
 		} else if errors.Is(err, ErrRetry) && s.hooks.OnRetry != nil {
@@ -292,38 +332,28 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		}
 		return nil, err
 	}
-	completed := 0
-	for i := range rows {
-		if !s.matches(keys[i], rows[i]) {
-			if s.hooks.OnConflict != nil {
-				s.hooks.OnConflict(ctx, keys[i].Scope)
-			}
-			return nil, ErrConflict
+	if replay != nil {
+		if s.hooks.OnHit != nil {
+			s.hooks.OnHit(ctx, keys[0].Scope)
 		}
-		if rows[i].status != nil {
-			completed++
-		}
+		return replay, nil
 	}
 	results := make([]Result, len(keys))
-	switch completed {
-	case len(keys):
-		for i, r := range rows {
-			var hdrs map[string][]string
-			if len(r.headers) > 0 {
-				_ = json.Unmarshal(r.headers, &hdrs)
+	if dup != nil && dup.row.status != nil {
+		// A repeat of a completed request: answer as it did, and remember
+		// that answer under this request's own key as well.
+		r := dup.row
+		results[0] = Result{Response: Response{Status: int(*r.status), Body: nonNil(r.body), Headers: decodeHeaders(r.headers)},
+			Replayed: true, Duplicate: true}
+		if keys[0].Value != "" {
+			if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
+				return nil, err
 			}
-			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body, Headers: hdrs}, Replayed: true}
 		}
 		if s.hooks.OnHit != nil {
 			s.hooks.OnHit(ctx, keys[0].Scope)
 		}
 		return results, nil
-	case 0:
-	default:
-		if s.hooks.OnConflict != nil {
-			s.hooks.OnConflict(ctx, keys[0].Scope)
-		}
-		return nil, ErrConflict
 	}
 
 	resps, err := fn(ctx)
@@ -344,19 +374,152 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		}
 	}
 	for i, resp := range resps {
-		if resp.Body == nil {
-			// A nil slice would be stored as NULL, which means "not completed".
-			resp.Body = []byte{}
-		}
+		// A nil slice would be stored as NULL, which means "not completed".
+		resp.Body = nonNil(resp.Body)
 		results[i] = Result{Response: resp}
 	}
-	if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
-		return nil, err
+	if keys[0].Value != "" {
+		if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
+			return nil, err
+		}
+	}
+	if dup != nil {
+		r := results[0]
+		hdrJSON, err := encodeHeaders(r.Headers)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, s.stmt.Save, dup.key.Subject, dup.key.Value, int32(r.Status), r.Body, dup.window.Milliseconds(), hdrJSON); err != nil {
+			return nil, classify("save content", err)
+		}
 	}
 	if s.hooks.OnMiss != nil {
 		s.hooks.OnMiss(ctx, keys[0].Scope)
 	}
 	return results, nil
+}
+
+func nonNil(b []byte) []byte {
+	if b == nil {
+		return []byte{}
+	}
+	return b
+}
+
+// encodeHeaders returns the headers column for h: NULL when there are none.
+func encodeHeaders(h map[string][]string) ([]byte, error) {
+	if len(h) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(h)
+}
+
+func decodeHeaders(b []byte) map[string][]string {
+	var h map[string][]string
+	if len(b) > 0 {
+		_ = json.Unmarshal(b, &h)
+	}
+	return h
+}
+
+// dupClaim is the content key of a request with Key.Dedup, claimed by run.
+type dupClaim struct {
+	key    Key
+	window time.Duration
+	row    row
+}
+
+// claimPhase claims the keys, applying LockTimeout around it. It returns the
+// results to replay when every key is completed. Otherwise, for a request
+// with Key.Dedup, it also claims the content key and returns it.
+func (s *Store) claimPhase(ctx context.Context, tx DB, keys []Key, order []int) ([]Result, *dupClaim, error) {
+	if s.lockTimeout != "" {
+		restore, err := s.setLockTimeout(ctx, tx)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Best effort: if a claim failed, the transaction is aborted and
+		// DoMany's rollback to its savepoint restores the settings.
+		defer restore()
+	}
+	// validate allows an empty Value only with Dedup, which DoMany allows
+	// only for a single key: such a request has no key to claim.
+	if keys[0].Value != "" {
+		replay, err := s.claimKeys(ctx, tx, keys, order)
+		if err != nil || replay != nil {
+			return replay, nil, err
+		}
+	}
+	if keys[0].Dedup == nil {
+		return nil, nil, nil
+	}
+	// The content key is claimed after the request's own key. Every request
+	// takes its key first and then at most this one row, so two requests
+	// never wait on each other in a cycle.
+	dup := s.contentKey(keys[0])
+	dup.row.want = fingerprint.Sum(s.secret, dup.key.Scope, dup.key.Request)
+	if err := s.claim(ctx, tx, dup.key, dup.window, &dup.row); err != nil {
+		return nil, nil, err
+	}
+	if !s.matches(dup.key, dup.row) {
+		// The value is derived from the fingerprint, so this takes a client
+		// that sent a content key's value as its own key.
+		if s.hooks.OnConflict != nil {
+			s.hooks.OnConflict(ctx, dup.key.Scope)
+		}
+		return nil, nil, ErrConflict
+	}
+	return nil, dup, nil
+}
+
+// contentKey returns the key under which a request with Key.Dedup records
+// its content. It shares the request's subject, and so its Citus shard. The
+// value is the content's fingerprint: it reveals nothing without Secret.
+func (s *Store) contentKey(key Key) *dupClaim {
+	content := key.Dedup.Content
+	if content == nil {
+		content = key.Request
+	}
+	value := contentKeyPrefix + hex.EncodeToString(fingerprint.Sum(s.secret, key.Scope, content))
+	return &dupClaim{key: Key{Subject: key.Subject, Value: value, Scope: key.Scope, Request: content}, window: key.Dedup.Window}
+}
+
+// contentKeyPrefix starts the value of every content key.
+const contentKeyPrefix = "pgidem-dedup:"
+
+// claimKeys claims the keys and returns the results to replay when all of them
+// are completed, or nil when fn must run.
+func (s *Store) claimKeys(ctx context.Context, tx DB, keys []Key, order []int) ([]Result, error) {
+	rows := make([]row, len(keys))
+	if err := s.claimAll(ctx, tx, keys, order, rows); err != nil {
+		return nil, err
+	}
+	completed := 0
+	for i := range rows {
+		if !s.matches(keys[i], rows[i]) {
+			if s.hooks.OnConflict != nil {
+				s.hooks.OnConflict(ctx, keys[i].Scope)
+			}
+			return nil, ErrConflict
+		}
+		if rows[i].status != nil {
+			completed++
+		}
+	}
+	switch completed {
+	case 0:
+		return nil, nil
+	case len(keys):
+		results := make([]Result, len(keys))
+		for i, r := range rows {
+			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body, Headers: decodeHeaders(r.headers)}, Replayed: true}
+		}
+		return results, nil
+	}
+	if s.hooks.OnConflict != nil {
+		s.hooks.OnConflict(ctx, keys[0].Scope)
+	}
+	return nil, ErrConflict
 }
 
 // batched reports whether n keys are claimed and saved with one statement
@@ -370,13 +533,9 @@ func (s *Store) saveAll(ctx context.Context, tx DB, keys []Key, order []int, res
 	if !s.batched(len(keys)) {
 		for _, i := range order {
 			r := results[i]
-			var hdrJSON []byte
-			if len(r.Headers) > 0 {
-				var err error
-				hdrJSON, err = json.Marshal(r.Headers)
-				if err != nil {
-					return err
-				}
+			hdrJSON, err := encodeHeaders(r.Headers)
+			if err != nil {
+				return err
 			}
 			if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(r.Status), r.Body, s.ttl.Milliseconds(), hdrJSON); err != nil {
 				return classify("save response", err)
@@ -431,17 +590,8 @@ func (s *Store) matches(key Key, r row) bool {
 	return false
 }
 
-// claimAll claims keys in the given order, applying LockTimeout around it.
+// claimAll claims keys in the given order.
 func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, rows []row) error {
-	if s.lockTimeout != "" {
-		restore, err := s.setLockTimeout(ctx, tx)
-		if err != nil {
-			return err
-		}
-		// Best effort: if a claim failed, the transaction is aborted and
-		// DoMany's rollback to its savepoint restores the settings.
-		defer restore()
-	}
 	for _, i := range order {
 		rows[i].want = fingerprint.Sum(s.secret, keys[i].Scope, keys[i].Request)
 	}
@@ -449,7 +599,7 @@ func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, ro
 		return s.claimMany(ctx, tx, keys, order, rows)
 	}
 	for _, i := range order {
-		if err := s.claim(ctx, tx, keys[i], &rows[i]); err != nil {
+		if err := s.claim(ctx, tx, keys[i], s.ttl, &rows[i]); err != nil {
 			return err
 		}
 	}
@@ -578,12 +728,13 @@ func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, r
 }
 
 // claim inserts or takes over the key, or reads it if another request holds it.
-func (s *Store) claim(ctx context.Context, tx DB, key Key, r *row) error {
+// ttl is how long the claimed key lives until its response is saved.
+func (s *Store) claim(ctx context.Context, tx DB, key Key, ttl time.Duration, r *row) error {
 	var err error
 	// Two attempts: the row can be removed by Cleanup between the two
 	// statements if it expired in that instant.
 	for range 2 {
-		err = tx.QueryRow(ctx, s.stmt.Claim, key.Subject, key.Value, r.want, s.ttl.Milliseconds()).
+		err = tx.QueryRow(ctx, s.stmt.Claim, key.Subject, key.Value, r.want, ttl.Milliseconds()).
 			Scan(&r.stored, &r.status, &r.body, &r.headers)
 		if !errors.Is(err, ErrNoRows) {
 			break
@@ -718,8 +869,14 @@ func (s *Store) Check(ctx context.Context, db DB) error {
 }
 
 func validate(key Key) error {
-	if key.Subject == "" || key.Value == "" || len(key.Value) > MaxKeyLen || len(key.Subject) > MaxSubjectLen {
+	if key.Subject == "" || len(key.Value) > MaxKeyLen || len(key.Subject) > MaxSubjectLen {
 		return ErrInvalidKey
+	}
+	if key.Dedup == nil && key.Value == "" {
+		return ErrInvalidKey
+	}
+	if key.Dedup != nil && key.Dedup.Window < time.Millisecond {
+		return fmt.Errorf("%w: Dedup.Window must be at least 1ms", ErrInvalidKey)
 	}
 	// PostgreSQL text holds valid UTF-8 without NUL bytes; anything else
 	// would fail in the database with a less useful error.

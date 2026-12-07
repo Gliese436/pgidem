@@ -25,6 +25,12 @@
 | 13 | 두 사용자가 우연히 같은 키 값을 보냄 | 키는 주체별로 따로이므로, 서로의 응답을 보지 않습니다. | `TestSubjectsAreIsolated` |
 | 14 | 요청이 실패해 트랜잭션이 롤백됨 | 아무것도 남지 않고, 재시도하면 다시 실행됩니다. | `TestFailureIsNotRecorded` |
 | 15 | TTL이 지난 키를 다시 씀 | 요청이 달라도 새 키로 취급합니다. `Cleanup`은 만료된 키를 나눠서 지우고, 새 요청이 막 넘겨받은 키는 지우지 않습니다. | `TestExpiryAndCleanup`, `TestCitusCleanup` |
+| 16 | 연타나 자동 재전송이 새 키(또는 키 없이)로 같은 내용을 보냄 | `Key.Dedup`을 두면 `Window` 안의 반복은 첫 응답을 재생합니다(`Duplicate` 표시). 반복 요청의 키에도 그 응답을 저장하므로, 그 키로 재시도해도 같은 응답을 받습니다. | `TestDedupNewKeyReplays`, `TestDedupWithoutKey` (*단위*) |
+| 17 | 그런 반복이 첫 요청이 아직 실행 중일 때 도착함 | 11처럼 기다렸다가 재생합니다. `LockTimeout`을 두면 `ErrInProgress`입니다. | `TestDedupConcurrentRepeatsWait` |
+| 18 | `Window`가 지난 뒤 같은 내용을 다시 보냄 | 새 요청으로 실행합니다. 첫 요청의 키로 재시도하면 키로 재생합니다. | `TestDedupWindowExpires` |
+| 19 | 반복이 기다리는 동안 첫 요청이 실패함 | 키도 내용도 남지 않고, 반복 요청이 실행됩니다. | `TestDedupRunsAfterRollback`, `TestDedupFailureUndoesBoth` (*단위*) |
+| 20 | 다른 주체나 다른 scope의 같은 내용, 또는 다른 내용 | 반복이 아닙니다. 다른 내용에 같은 키를 쓰면 여전히 `ErrConflict`입니다. | `TestDedupDistinguishes`, `TestDedupKeyFirst` (*단위*) |
+| 21 | 첫 요청이 느렸거나 잠금을 기다렸고, 끝난 직후 반복이 도착함 | `Window`는 응답을 저장한 시각부터 세므로 반복을 잡습니다. | `TestDedupWindowFromSave` |
 
 ## 테스트하지 않는 것
 

@@ -23,6 +23,7 @@ PostgreSQL 기반의 Go API용 트랜잭셔널 멱등성 키(Idempotency Key) �
   - `Cleanup`, `RunCleanup`, `RunCleanupWithJitter`: 만료된 키 백그라운드 정리
   - `Inspect`: 키 상태 읽기 전용 조회
   - `Response.Headers`: 응답 헤더 저장 및 재전송
+- **내용 기반 중복 방지**: `Key.Dedup`을 두면 새 키(또는 키 없이)로 온 연타·재전송도 짧은 시간 안에 같은 내용이면 반복으로 잡습니다
 
 ## 설치
 
@@ -99,6 +100,27 @@ go store.RunCleanupWithJitter(ctx, pgxidem.DB(pool), time.Minute, 10*time.Second
 // 읽기 전용 키 상태 조회
 status, err := store.Inspect(ctx, pgxidem.DB(pool), userID, keyVal)
 ```
+
+### 5. 새 키로 온 반복 요청 (`Dedup`)
+
+키는 같은 키를 다시 보내는 재시도만 잡습니다. 누를 때마다 새 키를 만드는 클라이언트라면 연타나 자동 재전송이 새 요청처럼 보입니다.
+`Key.Dedup`을 두면 같은 주체가 같은 scope에 같은 내용을 `Window` 안에 다시 보낸 요청도 반복으로 봅니다.
+
+```go
+res, err := store.Do(ctx, pgxidem.Wrap(tx), pgidem.Key{
+	Subject: userID,
+	Value:   r.Header.Get("Idempotency-Key"), // Dedup이 있으면 비워도 됩니다
+	Scope:   "messages.create",
+	Request: canonicalBody,
+	Dedup:   &pgidem.Dedup{Content: normalizedText, Window: 3 * time.Second},
+}, createMessage)
+// res.Duplicate: 같은 내용의 앞선 요청이 남긴 응답입니다.
+```
+
+반복 요청은 같은 키의 재시도처럼 첫 요청을 기다렸다가 그 응답을 재생하고, 자기 키에도 그 응답을 저장합니다.
+`Window`는 첫 응답을 저장한 시각부터 셉니다. 키를 먼저 확인하므로, 완료된 키의 재시도는 아무리 늦어도 키로 재생합니다.
+`Dedup`은 `Do`에서만 쓸 수 있습니다. 내용은 HMAC을 키로 한 행으로 남고, `Window`가 지나면 만료되어 `Cleanup`이 지웁니다.
+Secret을 교체하면 직전 `Window` 동안의 반복은 잊습니다.
 
 ## 문서
 

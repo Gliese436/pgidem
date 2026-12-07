@@ -11,9 +11,12 @@ var (
 	// HTTP APIs usually map it to 409 Conflict or 422 Unprocessable Entity.
 	ErrConflict = errors.New("pgidem: idempotency key reused with a different request")
 
-	// ErrInvalidKey is returned when a key or subject is empty, too long
+	// ErrInvalidKey is returned when a subject is empty, a key is empty
+	// without Key.Dedup, either is too long
 	// (MaxKeyLen, MaxSubjectLen) or malformed,
-	// or when DoMany receives the same key twice or more than Config.MaxKeys.
+	// or when DoMany receives the same key twice or more than Config.MaxKeys,
+	// or when Key.Dedup has a Window under 1ms or is passed to DoMany with
+	// several keys.
 	// HTTP APIs usually map it to 400 Bad Request.
 	ErrInvalidKey = errors.New("pgidem: invalid idempotency key")
 
