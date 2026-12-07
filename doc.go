@@ -30,6 +30,10 @@
 // transaction replays the stored response. Such failures, and deadlocks, are
 // reported as ErrRetry.
 //
+// A client that makes a new key for every tap defeats the key on a double
+// tap. Key.Dedup also catches such repeats: the same content from the same
+// subject in the same scope within a short window replays the first response.
+//
 // DoMany guards one operation with several keys and claims them in a fixed
 // order, so overlapping key sets never deadlock on each other.
 //

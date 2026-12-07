@@ -24,6 +24,7 @@ replays that response to every retry.
   - `Cleanup`, `RunCleanup`, and `RunCleanupWithJitter` for expired key eviction
   - `Inspect` for read-only key status inspection
   - `Response.Headers` persistence and replay
+- **Content dedup**: `Key.Dedup` also catches double taps and resends that arrive under a new key (or none) with the same content within a short window
 
 ## Install
 
@@ -100,6 +101,31 @@ go store.RunCleanupWithJitter(ctx, pgxidem.DB(pool), time.Minute, 10*time.Second
 // Read-only key inspection
 status, err := store.Inspect(ctx, pgxidem.DB(pool), userID, keyVal)
 ```
+
+### 5. Repeats under a new key (`Dedup`)
+
+A key only catches retries that reuse it. Some clients make a new key per tap,
+so a double tap or an automatic resend looks like a new request. Set
+`Key.Dedup` to also treat a request as a repeat when the same subject sent the
+same content for the same scope within `Window`:
+
+```go
+res, err := store.Do(ctx, pgxidem.Wrap(tx), pgidem.Key{
+	Subject: userID,
+	Value:   r.Header.Get("Idempotency-Key"), // may be empty with Dedup
+	Scope:   "messages.create",
+	Request: canonicalBody,
+	Dedup:   &pgidem.Dedup{Content: normalizedText, Window: 3 * time.Second},
+}, createMessage)
+// res.Duplicate: the response of an earlier request with the same content.
+```
+
+A repeat waits for the first request like a same-key retry and replays its
+response; its own key keeps that response. `Window` counts from when the first
+response was saved. The key is checked first, so a retry of a completed key
+replays however late it comes. `Dedup` works with `Do` only. The content is
+stored as a row keyed by its HMAC, which expires after `Window` and is removed
+by `Cleanup`. Rotating the secret forgets the repeats of the last `Window`.
 
 ## Documentation
 
