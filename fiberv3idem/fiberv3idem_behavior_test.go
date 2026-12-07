@@ -22,8 +22,9 @@ import (
 )
 
 // newApp returns an app with handler behind the middleware at POST /items,
-// on a table of its own. The test is skipped without a database.
-func newApp(t *testing.T, onError func(fiber.Ctx, error) error, handler fiber.Handler) *fiber.App {
+// on a table of its own, and the pool it uses. The test is skipped without a
+// database.
+func newApp(t *testing.T, onError func(fiber.Ctx, error) error, handler fiber.Handler) (*fiber.App, *pgxpool.Pool) {
 	t.Helper()
 	dsn := os.Getenv("PGIDEM_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -62,7 +63,7 @@ func newApp(t *testing.T, onError func(fiber.Ctx, error) error, handler fiber.Ha
 		Subject: func(fiber.Ctx) (string, error) { return "user-1", nil },
 		OnError: onError,
 	}), handler)
-	return app
+	return app, pool
 }
 
 // post sends body to /items under key and returns the response and its body.
@@ -82,7 +83,7 @@ func post(t *testing.T, app *fiber.App, key, body string) (*http.Response, strin
 // A retry gets every value of a repeated header, and no cookie.
 func TestReplayHeaders(t *testing.T) {
 	calls := 0
-	app := newApp(t, nil, func(c fiber.Ctx) error {
+	app, _ := newApp(t, nil, func(c fiber.Ctx) error {
 		calls++
 		c.Response().Header.Add("X-Multi", "a")
 		c.Response().Header.Add("X-Multi", "b")
@@ -112,7 +113,7 @@ func TestReplayHeaders(t *testing.T) {
 // nothing, so a retry runs the handler again.
 func TestHandlerErrorPassesThrough(t *testing.T) {
 	calls := 0
-	app := newApp(t, func(c fiber.Ctx, err error) error {
+	app, _ := newApp(t, func(c fiber.Ctx, err error) error {
 		t.Errorf("OnError called for a handler error: %v", err)
 		return err
 	}, func(c fiber.Ctx) error {
@@ -128,10 +129,56 @@ func TestHandlerErrorPassesThrough(t *testing.T) {
 	}
 }
 
+// The handlers write through the request's transaction. An answer with a
+// 5xx status rolls it back and stores nothing, so a retry runs them again.
+func TestServerErrorRollsBack(t *testing.T) {
+	side := fmt.Sprintf("pgidem_fiberv3_side_%d", time.Now().UnixNano())
+	calls := 0
+	app, pool := newApp(t, nil, func(c fiber.Ctx) error {
+		calls++
+		ctx := c.Context()
+		tx, ok := fiberv3idem.TxFromContext(ctx)
+		if !ok {
+			return errors.New("no transaction in the handler's context")
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO "+side+" VALUES ($1)", calls); err != nil {
+			return err
+		}
+		if calls == 1 {
+			return c.Status(fiber.StatusServiceUnavailable).SendString("try again")
+		}
+		return c.Status(fiber.StatusCreated).SendString("made")
+	})
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, "CREATE TABLE "+side+" (n int)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP TABLE IF EXISTS "+side) })
+
+	for i, want := range []struct {
+		status      int
+		body        string
+		calls, rows int
+	}{
+		{fiber.StatusServiceUnavailable, "try again", 1, 0}, // sent, but rolled back
+		{fiber.StatusCreated, "made", 2, 1},                 // runs again
+		{fiber.StatusCreated, "made", 2, 1},                 // replays
+	} {
+		resp, body := post(t, app, "k1", `{}`)
+		var rows int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+side).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want.status || body != want.body || calls != want.calls || rows != want.rows {
+			t.Fatalf("request %d: %d %q, handler ran %d times, %d rows; want %+v", i+1, resp.StatusCode, body, calls, rows, want)
+		}
+	}
+}
+
 // OnError answers for every error of the middleware, not only the early ones.
 func TestOnErrorGetsConflict(t *testing.T) {
 	var got error
-	app := newApp(t, func(c fiber.Ctx, err error) error {
+	app, _ := newApp(t, func(c fiber.Ctx, err error) error {
 		got = err
 		return c.Status(fiber.StatusTeapot).SendString("custom")
 	}, func(c fiber.Ctx) error { return c.SendString("ok") })
@@ -148,7 +195,7 @@ func TestOnErrorGetsConflict(t *testing.T) {
 // Without OnError, a client error says what is wrong and a server error
 // does not quote the database.
 func TestDefaultErrorBodies(t *testing.T) {
-	app := newApp(t, nil, func(c fiber.Ctx) error { return c.SendString("ok") })
+	app, _ := newApp(t, nil, func(c fiber.Ctx) error { return c.SendString("ok") })
 	resp, body := post(t, app, "bad key", `{}`)
 	if resp.StatusCode != fiber.StatusBadRequest || !strings.Contains(body, "invalid idempotency key") {
 		t.Fatalf("invalid key: %d %q", resp.StatusCode, body)

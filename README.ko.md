@@ -87,6 +87,18 @@ if err := tx.Commit(ctx); err != nil {
 
 ### 3. HTTP 미들웨어 (`httpidem` / `fiberidem`)
 
+미들웨어가 트랜잭션을 열고, 핸들러를 실행한 뒤 커밋합니다. 핸들러는
+`TxFromContext`로 그 트랜잭션을 받아 쓰기 작업을 하므로, 핸들러의 작업은 키와
+저장된 응답과 함께 커밋됩니다:
+
+```go
+tx, ok := httpidem.TxFromContext(r.Context()) // 키가 없는 요청이면 ok는 false
+```
+
+핸들러 에러(Fiber)나 5xx 응답은 트랜잭션을 롤백하고 아무것도 저장하지 않으므로,
+같은 키로 재시도하면 핸들러가 다시 실행됩니다. 4xx를 포함한 나머지 응답은
+저장되어 재생됩니다.
+
 - `net/http`: [`examples/nethttp`](examples/nethttp/README.ko.md)
 - `gofiber/fiber/v2`: [`examples/fiber`](examples/fiber/README.ko.md)
 

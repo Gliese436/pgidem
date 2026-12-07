@@ -153,3 +153,81 @@ func TestHTTPIdemHeaders(t *testing.T) {
 		t.Errorf("handler ran %d times, want 1", calls.Load())
 	}
 }
+
+// The handler writes through the request's transaction. An answer with a
+// 5xx status rolls it back and stores nothing, so a retry runs it again.
+func TestHTTPIdemServerErrorRollsBack(t *testing.T) {
+	db := pgtest.New(t)
+	ctx := context.Background()
+	store, err := pgidem.New(pgidem.Config{Table: db.Table, Secret: []byte("0123456789abcdef0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	side := db.Table + "_side"
+	if _, err := db.Pool.Exec(ctx, "CREATE TABLE "+side+" (n int)"); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	mw := httpidem.Middleware(httpidem.Config{
+		Store: store,
+		BeginTx: func(ctx context.Context) (httpidem.Tx, error) {
+			tx, err := db.Pool.Begin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return e2eTx{pgxidem.Wrap(tx), tx}, nil
+		},
+		Subject: func(*http.Request) (string, error) { return "e2e-user", nil },
+	})
+	srv := httptest.NewServer(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		tx, ok := httpidem.TxFromContext(r.Context())
+		if !ok {
+			t.Error("no transaction in the handler's context")
+			return
+		}
+		if _, err := tx.Exec(r.Context(), "INSERT INTO "+side+" VALUES ($1)", n); err != nil {
+			t.Error(err)
+		}
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "try again", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("made"))
+	})))
+	defer srv.Close()
+
+	for i, want := range []struct {
+		status      int
+		body        string
+		calls, rows int
+	}{
+		{http.StatusServiceUnavailable, "try again\n", 1, 0}, // sent, but rolled back
+		{http.StatusCreated, "made", 2, 1},                   // runs again
+		{http.StatusCreated, "made", 2, 1},                   // replays
+	} {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/items", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Idempotency-Key", "failing-1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var rows int
+		if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM "+side).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want.status || string(body) != want.body || int(calls.Load()) != want.calls || rows != want.rows {
+			t.Fatalf("request %d: %d %q, handler ran %d times, %d rows; want %+v", i+1, resp.StatusCode, body, calls.Load(), rows, want)
+		}
+		if i == 0 && resp.Header.Get("Retry-After") != "1" {
+			t.Errorf("the failed answer lost its headers: %v", resp.Header)
+		}
+	}
+}

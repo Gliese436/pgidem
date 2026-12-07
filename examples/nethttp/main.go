@@ -44,6 +44,10 @@ func main() {
 	if _, err := pool.Exec(ctx, ddl); err != nil {
 		log.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS payments (
+		id bigserial PRIMARY KEY, user_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		log.Fatal(err)
+	}
 
 	store, err := pgidem.New(pgidem.Config{
 		Secret:           []byte("0123456789abcdef0123456789abcdef"),
@@ -78,12 +82,23 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("POST /payments", mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The middleware's transaction: the payment is committed together
+		// with the key and the stored response, or not at all.
+		tx, ok := httpidem.TxFromContext(r.Context())
+		if !ok {
+			http.Error(w, "Idempotency-Key header is required", http.StatusBadRequest)
+			return
+		}
+		var id int64
+		if err := tx.QueryRow(r.Context(), `INSERT INTO payments (user_id) VALUES ($1) RETURNING id`,
+			r.Header.Get("X-User-ID")).Scan(&id); err != nil {
+			// A 5xx answer rolls the transaction back and is not stored.
+			http.Error(w, "payment failed", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":     "charged",
-			"created_at": time.Now().UTC().Format(time.RFC3339Nano),
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "charged", "payment_id": id})
 	})))
 
 	log.Println("listening on :8080")

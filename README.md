@@ -88,6 +88,18 @@ if err := tx.Commit(ctx); err != nil {
 
 ### 3. HTTP Middleware (`httpidem` / `fiberidem`)
 
+The middleware opens the transaction, runs the handler and commits. The
+handler gets that transaction with `TxFromContext` and writes through it, so
+its work is committed together with the key and the stored response:
+
+```go
+tx, ok := httpidem.TxFromContext(r.Context()) // ok is false without a key
+```
+
+A handler error (Fiber) or a response with a 5xx status rolls the
+transaction back and stores nothing, so a retry of the key runs the handler
+again. Other responses, 4xx included, are stored and replayed.
+
 - `net/http`: see [`examples/nethttp`](examples/nethttp/README.md)
 - `gofiber/fiber/v2`: see [`examples/fiber`](examples/fiber/README.md)
 
