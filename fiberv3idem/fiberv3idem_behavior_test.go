@@ -26,6 +26,12 @@ import (
 // database.
 func newApp(t *testing.T, onError func(fiber.Ctx, error) error, handler fiber.Handler) (*fiber.App, *pgxpool.Pool) {
 	t.Helper()
+	return newAppWith(t, func(c *fiberv3idem.Config) { c.OnError = onError }, handler)
+}
+
+// newAppWith is newApp with the middleware's Config changed by configure.
+func newAppWith(t *testing.T, configure func(*fiberv3idem.Config), handler fiber.Handler) (*fiber.App, *pgxpool.Pool) {
+	t.Helper()
 	dsn := os.Getenv("PGIDEM_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("PGIDEM_TEST_DATABASE_URL not set")
@@ -51,7 +57,7 @@ func newApp(t *testing.T, onError func(fiber.Ctx, error) error, handler fiber.Ha
 	}
 
 	app := fiber.New()
-	app.Post("/items", fiberv3idem.Middleware(fiberv3idem.Config{
+	cfg := fiberv3idem.Config{
 		Store: store,
 		BeginTx: func(ctx context.Context) (fiberv3idem.Tx, error) {
 			tx, err := pool.Begin(ctx)
@@ -61,16 +67,19 @@ func newApp(t *testing.T, onError func(fiber.Ctx, error) error, handler fiber.Ha
 			return e2eTx{pgxidem.Wrap(tx), tx}, nil
 		},
 		Subject: func(fiber.Ctx) (string, error) { return "user-1", nil },
-		OnError: onError,
-	}), handler)
+	}
+	configure(&cfg)
+	app.Post("/items", fiberv3idem.Middleware(cfg), handler)
 	return app, pool
 }
 
-// post sends body to /items under key and returns the response and its body.
+// post sends body to /items under key (none if empty) and returns the response and its body.
 func post(t *testing.T, app *fiber.App, key, body string) (*http.Response, string) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(body))
-	req.Header.Set("Idempotency-Key", key)
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 	resp, err := app.Test(req)
 	if err != nil {
 		t.Fatal(err)
@@ -231,4 +240,80 @@ func TestMiddlewareRequiresConfig(t *testing.T) {
 		}
 	}()
 	fiberv3idem.Middleware(fiberv3idem.Config{})
+}
+
+// With Required, a request without a key is rejected with 400 before the
+// handlers run, through OnError if set.
+func TestRequiredKey(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		var got error
+		app, _ := newAppWith(t, func(c *fiberv3idem.Config) {
+			c.Required = true
+			if custom {
+				c.OnError = func(c fiber.Ctx, err error) error {
+					got = err
+					return c.SendStatus(fiber.StatusTeapot)
+				}
+			}
+		}, func(c fiber.Ctx) error {
+			t.Error("handler ran")
+			return nil
+		})
+		resp, body := post(t, app, "", `{}`)
+		want := fiber.StatusBadRequest
+		if custom {
+			want = fiber.StatusTeapot
+		}
+		if resp.StatusCode != want || custom != errors.Is(got, pgidem.ErrInvalidKey) {
+			t.Errorf("OnError set = %v: %d %q, OnError got %v", custom, resp.StatusCode, body, got)
+		}
+	}
+}
+
+// A status that Keep rejects is sent, but its writes roll back and a retry
+// runs the handlers again. A kept status replays.
+func TestKeepRejectsStatus(t *testing.T) {
+	side := fmt.Sprintf("pgidem_fiberv3idem_keep_%d", time.Now().UnixNano())
+	calls := 0
+	app, pool := newAppWith(t, func(c *fiberv3idem.Config) {
+		c.Keep = func(status int) bool { return status < 400 }
+	}, func(c fiber.Ctx) error {
+		calls++
+		ctx := c.Context()
+		tx, ok := fiberv3idem.TxFromContext(ctx)
+		if !ok {
+			return errors.New("no transaction in the handler's context")
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO "+side+" VALUES ($1)", calls); err != nil {
+			return err
+		}
+		if calls == 1 {
+			return c.Status(fiber.StatusForbidden).SendString("not yet")
+		}
+		return c.Status(fiber.StatusCreated).SendString("made")
+	})
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, "CREATE TABLE "+side+" (n int)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP TABLE IF EXISTS "+side) })
+
+	for i, want := range []struct {
+		status      int
+		body        string
+		calls, rows int
+	}{
+		{fiber.StatusForbidden, "not yet", 1, 0}, // sent, but rolled back
+		{fiber.StatusCreated, "made", 2, 1},      // runs again
+		{fiber.StatusCreated, "made", 2, 1},      // replays
+	} {
+		resp, body := post(t, app, "k1", `{}`)
+		var rows int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+side).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want.status || body != want.body || calls != want.calls || rows != want.rows {
+			t.Fatalf("request %d: %d %q, handler ran %d times, %d rows; want %+v", i+1, resp.StatusCode, body, calls, rows, want)
+		}
+	}
 }

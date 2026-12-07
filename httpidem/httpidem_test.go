@@ -286,3 +286,71 @@ func TestMiddleware_RequestTooLarge(t *testing.T) {
 		}
 	}
 }
+
+// With Required, a request without a key is rejected with 400 before the
+// handler or a transaction, through OnError if set.
+func TestMiddleware_RequiredKey(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		var got error
+		cfg := Config{
+			Store:    newTestStore(t),
+			BeginTx:  func(context.Context) (Tx, error) { t.Error("BeginTx called"); return nil, errors.New("unreachable") },
+			Subject:  func(*http.Request) (string, error) { return "user-1", nil },
+			Required: true,
+		}
+		want := http.StatusBadRequest
+		if custom {
+			want = http.StatusTeapot
+			cfg.OnError = func(w http.ResponseWriter, _ *http.Request, err error) {
+				got = err
+				w.WriteHeader(http.StatusTeapot)
+			}
+		}
+		h := Middleware(cfg)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("handler ran") }))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/items", strings.NewReader(`{}`)))
+		if rec.Code != want || custom != errors.Is(got, pgidem.ErrInvalidKey) {
+			t.Errorf("OnError set = %v: status %d %q, OnError got %v", custom, rec.Code, rec.Body.String(), got)
+		}
+		if !custom && !strings.Contains(rec.Body.String(), DefaultHeader) {
+			t.Errorf("body %q does not name the header", rec.Body.String())
+		}
+	}
+}
+
+// A status that Keep rejects is sent but not stored: the transaction rolls
+// back and a retry runs the handler again. Kept statuses replay.
+func TestMiddleware_Keep(t *testing.T) {
+	tx := &mockTx{}
+	status := http.StatusForbidden
+	calls := 0
+	h := Middleware(Config{
+		Store:   newTestStore(t),
+		BeginTx: func(context.Context) (Tx, error) { tx.committed, tx.rolledBack = false, false; return tx, nil },
+		Subject: func(*http.Request) (string, error) { return "user-1", nil },
+		Keep:    func(status int) bool { return status < 400 },
+	})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(http.StatusText(status)))
+	}))
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/items", strings.NewReader(`{}`))
+		req.Header.Set(DefaultHeader, "key-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(); rec.Code != http.StatusForbidden || tx.committed || !tx.rolledBack || tx.completed {
+		t.Fatalf("403: code %d, committed %v, stored %v", rec.Code, tx.committed, tx.completed)
+	}
+	status = http.StatusCreated
+	if rec := send(); rec.Code != http.StatusCreated || !tx.committed || calls != 2 {
+		t.Fatalf("retry: code %d, committed %v, handler ran %d times", rec.Code, tx.committed, calls)
+	}
+	status = http.StatusTeapot // not used: the retry replays
+	if rec := send(); rec.Code != http.StatusCreated || calls != 2 {
+		t.Fatalf("replay: code %d, handler ran %d times", rec.Code, calls)
+	}
+}

@@ -58,8 +58,20 @@ type Config struct {
 	// rejects the request with 401 Unauthorized.
 	Subject func(r *http.Request) (string, error)
 	// Header is the request header that carries the key. Defaults to
-	// DefaultHeader. A request without it passes through untouched.
+	// DefaultHeader. A request without it passes through untouched, unless
+	// Required is set.
 	Header string
+	// Required rejects a request without a key with 400 Bad Request (an
+	// error wrapping pgidem.ErrInvalidKey, passed to OnError if set),
+	// instead of passing it through. Use it on routes that must not run
+	// without a key, such as payments.
+	Required bool
+	// Keep reports whether a response with this status is stored and
+	// replayed to retries of the key. A response it rejects is sent, but the
+	// transaction is rolled back and nothing is stored, so a retry runs the
+	// handler again. Defaults to every status below 500. To replay only
+	// successes, use func(status int) bool { return status < 400 }.
+	Keep func(status int) bool
 	// MaxKeyLength bounds the key's length in bytes. Defaults to
 	// DefaultMaxKeyLength, which is also the most pgidem accepts.
 	MaxKeyLength int
@@ -79,8 +91,13 @@ type Config struct {
 // status, body and headers, except Set-Cookie and hop-by-hop headers.
 //
 // The handler finds the transaction with TxFromContext. A response with a
-// 5xx status counts as a failure: it is sent, but the transaction is rolled
-// back and nothing is stored, so a retry of the key runs the handler again.
+// 5xx status (or any status Config.Keep rejects) counts as a failure: it is
+// sent, but the transaction is rolled back and nothing is stored, so a retry
+// of the key runs the handler again.
+//
+// A replay does not run the handler, so checks made inside it, such as
+// authorization, are not repeated for retries. Run such checks before this
+// middleware if a retry must pass them again.
 //
 // Middleware panics if a required Config field is missing.
 func Middleware(cfg Config) func(http.Handler) http.Handler {
@@ -95,23 +112,28 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 	if maxKeyLen <= 0 {
 		maxKeyLen = DefaultMaxKeyLength
 	}
+	keep := mw.Keep(cfg.Keep)
 	maxReqBytes := cfg.MaxRequestBytes
 	if maxReqBytes <= 0 {
 		maxReqBytes = DefaultMaxRequestBytes
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			keyVal := r.Header.Get(header)
-			if keyVal == "" {
-				next.ServeHTTP(w, r)
-				return
-			}
 			fail := func(err error, status int) {
 				if cfg.OnError != nil {
 					cfg.OnError(w, r, err)
 					return
 				}
 				http.Error(w, mw.Message(status, err), status)
+			}
+			keyVal := r.Header.Get(header)
+			if keyVal == "" {
+				if cfg.Required {
+					fail(mw.MissingKey(header), http.StatusBadRequest)
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
 			}
 			if len(keyVal) > maxKeyLen {
 				fail(fmt.Errorf("%w: longer than %d bytes", pgidem.ErrInvalidKey, maxKeyLen), http.StatusBadRequest)
@@ -155,7 +177,7 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				rec = &responseRecorder{header: make(http.Header)}
 				next.ServeHTTP(rec, r.WithContext(mw.WithTx(ctx, tx)))
 				resp := rec.response()
-				if mw.Failed(resp.Status) {
+				if !keep(resp.Status) {
 					return resp, mw.ErrFailed
 				}
 				return resp, nil
