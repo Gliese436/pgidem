@@ -6,19 +6,20 @@ package httpidem
 import (
 	"bytes"
 	"context"
-	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/Gliese436/pgidem"
+	"github.com/Gliese436/pgidem/internal/mw"
 )
 
 // DefaultHeader is the HTTP header used for the idempotency key.
-const DefaultHeader = "Idempotency-Key"
+const DefaultHeader = mw.DefaultHeader
 
 // DefaultMaxKeyLength is the default maximum length of an idempotency key header.
-const DefaultMaxKeyLength = 256
+const DefaultMaxKeyLength = pgidem.MaxKeyLen
 
 // DefaultMaxRequestBytes is the default maximum request body size read for hashing (10 MiB).
 const DefaultMaxRequestBytes int64 = 10 << 20
@@ -31,18 +32,39 @@ type Tx interface {
 }
 
 // Config configures the HTTP idempotency middleware.
+// Store, BeginTx and Subject are required.
 type Config struct {
-	Store           *pgidem.Store
-	BeginTx         func(ctx context.Context) (Tx, error)
-	Subject         func(r *http.Request) (string, error)
-	Header          string
-	MaxKeyLength    int
+	Store   *pgidem.Store
+	BeginTx func(ctx context.Context) (Tx, error)
+	// Subject returns who sends the request, such as a user ID. An error
+	// rejects the request with 401 Unauthorized.
+	Subject func(r *http.Request) (string, error)
+	// Header is the request header that carries the key. Defaults to
+	// DefaultHeader. A request without it passes through untouched.
+	Header string
+	// MaxKeyLength bounds the key's length in bytes. Defaults to
+	// DefaultMaxKeyLength, which is also the most pgidem accepts.
+	MaxKeyLength int
+	// MaxRequestBytes bounds the request body. Defaults to
+	// DefaultMaxRequestBytes.
 	MaxRequestBytes int64
-	OnError         func(w http.ResponseWriter, r *http.Request, err error)
+	// OnError, if set, writes the response for a request the middleware
+	// rejects or fails, in place of the default plain-text answer. Use
+	// errors.Is with pgidem's errors to tell them apart.
+	OnError func(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // Middleware wraps an http.Handler with idempotency handling.
+//
+// The handler's response is buffered. It is sent, and stored for retries of
+// the key, only after the transaction has committed. Retries get the stored
+// status, body and headers, except Set-Cookie and hop-by-hop headers.
+//
+// Middleware panics if a required Config field is missing.
 func Middleware(cfg Config) func(http.Handler) http.Handler {
+	if cfg.Store == nil || cfg.BeginTx == nil || cfg.Subject == nil {
+		panic("httpidem: Config.Store, BeginTx and Subject are required")
+	}
 	header := cfg.Header
 	if header == "" {
 		header = DefaultHeader
@@ -62,20 +84,27 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if len(keyVal) > maxKeyLen || !isValidKey(keyVal) {
-				http.Error(w, "invalid idempotency key", http.StatusBadRequest)
+			fail := func(err error, status int) {
+				if cfg.OnError != nil {
+					cfg.OnError(w, r, err)
+					return
+				}
+				http.Error(w, mw.Message(status, err), status)
+			}
+			if len(keyVal) > maxKeyLen {
+				fail(fmt.Errorf("%w: longer than %d bytes", pgidem.ErrInvalidKey, maxKeyLen), http.StatusBadRequest)
 				return
 			}
 			subject, err := cfg.Subject(r)
 			if err != nil {
-				writeError(w, r, cfg.OnError, err, http.StatusUnauthorized)
+				fail(err, http.StatusUnauthorized)
 				return
 			}
 			var reqBody []byte
 			if r.Body != nil {
 				reqBody, err = io.ReadAll(io.LimitReader(r.Body, maxReqBytes+1))
 				if err != nil {
-					writeError(w, r, cfg.OnError, err, http.StatusBadRequest)
+					fail(err, http.StatusBadRequest)
 					return
 				}
 				if int64(len(reqBody)) > maxReqBytes {
@@ -85,12 +114,13 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				r.Body = io.NopCloser(bytes.NewReader(reqBody))
 			}
 
-			tx, err := cfg.BeginTx(r.Context())
+			ctx := r.Context()
+			tx, err := cfg.BeginTx(ctx)
 			if err != nil {
-				writeError(w, r, cfg.OnError, err, http.StatusInternalServerError)
+				fail(err, http.StatusInternalServerError)
 				return
 			}
-			defer func() { _ = tx.Rollback(r.Context()) }()
+			defer func() { _ = tx.Rollback(ctx) }()
 
 			key := pgidem.Key{
 				Subject: subject,
@@ -98,36 +128,32 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				Scope:   r.Method + " " + r.URL.RequestURI(),
 				Request: reqBody,
 			}
-			res, err := cfg.Store.Do(r.Context(), tx, key, func(ctx context.Context) (pgidem.Response, error) {
-				rec := &responseRecorder{header: make(http.Header), status: http.StatusOK}
+			var rec *responseRecorder // set when the handler ran for this request
+			res, err := cfg.Store.Do(ctx, tx, key, func(ctx context.Context) (pgidem.Response, error) {
+				rec = &responseRecorder{header: make(http.Header)}
 				next.ServeHTTP(rec, r.WithContext(ctx))
-				headers := make(map[string][]string)
-				for k, vals := range rec.header {
-					lk := strings.ToLower(k)
-					if len(vals) > 0 && !isFilteredHeader(lk) {
-						headers[lk] = append([]string(nil), vals...)
-					}
-				}
-				return pgidem.Response{Status: rec.status, Body: rec.body.Bytes(), Headers: headers}, nil
+				return rec.response(), nil
 			})
 			if err != nil {
-				status := http.StatusInternalServerError
-				switch {
-				case errors.Is(err, pgidem.ErrInvalidKey):
-					status = http.StatusBadRequest
-				case errors.Is(err, pgidem.ErrConflict), errors.Is(err, pgidem.ErrInProgress):
-					status = http.StatusConflict
+				fail(err, mw.Status(err))
+				return
+			}
+			if err := tx.Commit(ctx); err != nil {
+				fail(err, http.StatusInternalServerError)
+				return
+			}
+			h := w.Header()
+			if rec != nil {
+				// The first answer carries every header the handler set,
+				// including those that are not stored for retries.
+				for k, vals := range rec.header {
+					h[k] = vals
 				}
-				writeError(w, r, cfg.OnError, err, status)
-				return
-			}
-			if err := tx.Commit(r.Context()); err != nil {
-				writeError(w, r, cfg.OnError, err, http.StatusInternalServerError)
-				return
-			}
-			for k, vals := range res.Headers {
-				for _, v := range vals {
-					w.Header().Add(k, v)
+			} else {
+				for k, vals := range res.Headers {
+					for _, v := range vals {
+						h.Add(k, v)
+					}
 				}
 			}
 			w.WriteHeader(res.Status)
@@ -136,42 +162,35 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 	}
 }
 
-func writeError(w http.ResponseWriter, r *http.Request, onErr func(http.ResponseWriter, *http.Request, error), err error, status int) {
-	if onErr != nil {
-		onErr(w, r, err)
-		return
-	}
-	http.Error(w, err.Error(), status)
-}
-
-func isValidKey(s string) bool {
-	if strings.TrimSpace(s) == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-func isFilteredHeader(lowerName string) bool {
-	switch lowerName {
-	case "set-cookie", "connection", "keep-alive", "proxy-authenticate",
-		"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade":
-		return true
-	default:
-		return false
-	}
-}
-
+// responseRecorder buffers the handler's response.
 type responseRecorder struct {
 	header http.Header
-	status int
+	status int // 0 until WriteHeader or Write
 	body   bytes.Buffer
 }
 
-func (r *responseRecorder) Header() http.Header         { return r.header }
-func (r *responseRecorder) WriteHeader(status int)      { r.status = status }
-func (r *responseRecorder) Write(b []byte) (int, error) { return r.body.Write(b) }
+func (r *responseRecorder) Header() http.Header { return r.header }
+
+// WriteHeader keeps the first status, as net/http does.
+func (r *responseRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+}
+
+func (r *responseRecorder) Write(b []byte) (int, error) {
+	r.WriteHeader(http.StatusOK)
+	return r.body.Write(b)
+}
+
+// response returns what is stored for retries.
+func (r *responseRecorder) response() pgidem.Response {
+	r.WriteHeader(http.StatusOK) // a handler that wrote nothing
+	headers := make(map[string][]string)
+	for k, vals := range r.header {
+		if lk := strings.ToLower(k); len(vals) > 0 && mw.Stored(lk) {
+			headers[lk] = append([]string(nil), vals...)
+		}
+	}
+	return pgidem.Response{Status: r.status, Body: r.body.Bytes(), Headers: headers}
+}

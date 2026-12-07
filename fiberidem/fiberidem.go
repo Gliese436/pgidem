@@ -5,18 +5,19 @@ package fiberidem
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/Gliese436/pgidem"
+	"github.com/Gliese436/pgidem/internal/mw"
 	"github.com/gofiber/fiber/v2"
 )
 
 // DefaultHeader is the HTTP header used for the idempotency key.
-const DefaultHeader = "Idempotency-Key"
+const DefaultHeader = mw.DefaultHeader
 
 // DefaultMaxKeyLength is the default maximum length of an idempotency key header.
-const DefaultMaxKeyLength = 256
+const DefaultMaxKeyLength = pgidem.MaxKeyLen
 
 // Tx represents a database transaction that can be committed or rolled back.
 type Tx interface {
@@ -26,17 +27,39 @@ type Tx interface {
 }
 
 // Config configures the Fiber idempotency middleware.
+// Store, BeginTx and Subject are required.
 type Config struct {
-	Store        *pgidem.Store
-	BeginTx      func(ctx context.Context) (Tx, error)
-	Subject      func(c *fiber.Ctx) (string, error)
-	Header       string
+	Store   *pgidem.Store
+	BeginTx func(ctx context.Context) (Tx, error)
+	// Subject returns who sends the request, such as a user ID. An error
+	// rejects the request with 401 Unauthorized.
+	Subject func(c *fiber.Ctx) (string, error)
+	// Header is the request header that carries the key. Defaults to
+	// DefaultHeader. A request without it passes through untouched.
+	Header string
+	// MaxKeyLength bounds the key's length in bytes. Defaults to
+	// DefaultMaxKeyLength, which is also the most pgidem accepts.
 	MaxKeyLength int
-	OnError      func(c *fiber.Ctx, err error) error
+	// OnError, if set, writes the response for a request the middleware
+	// rejects or fails, in place of the default plain-text answer. Use
+	// errors.Is with pgidem's errors to tell them apart. An error returned
+	// by a later handler is not passed to it.
+	OnError func(c *fiber.Ctx, err error) error
 }
 
 // Middleware returns a Fiber middleware handler with idempotency handling.
+//
+// The response of the handlers after it is stored for retries of the key
+// once they return without an error. Retries get the stored status, body and
+// headers, except Set-Cookie and hop-by-hop headers. An error from a handler
+// rolls the transaction back, stores nothing, and goes on to Fiber's error
+// handler as it would without the middleware.
+//
+// Middleware panics if a required Config field is missing.
 func Middleware(cfg Config) fiber.Handler {
+	if cfg.Store == nil || cfg.BeginTx == nil || cfg.Subject == nil {
+		panic("fiberidem: Config.Store, BeginTx and Subject are required")
+	}
 	header := cfg.Header
 	if header == "" {
 		header = DefaultHeader
@@ -50,18 +73,24 @@ func Middleware(cfg Config) fiber.Handler {
 		if keyVal == "" {
 			return c.Next()
 		}
-		if len(keyVal) > maxKeyLen || !isValidKey(keyVal) {
-			return c.Status(fiber.StatusBadRequest).SendString("invalid idempotency key")
+		fail := func(err error, status int) error {
+			if cfg.OnError != nil {
+				return cfg.OnError(c, err)
+			}
+			return c.Status(status).SendString(mw.Message(status, err))
+		}
+		if len(keyVal) > maxKeyLen {
+			return fail(fmt.Errorf("%w: longer than %d bytes", pgidem.ErrInvalidKey, maxKeyLen), fiber.StatusBadRequest)
 		}
 		subject, err := cfg.Subject(c)
 		if err != nil {
-			return writeError(c, cfg.OnError, err, fiber.StatusUnauthorized)
+			return fail(err, fiber.StatusUnauthorized)
 		}
 
 		ctx := c.UserContext()
 		tx, err := cfg.BeginTx(ctx)
 		if err != nil {
-			return writeError(c, cfg.OnError, err, fiber.StatusInternalServerError)
+			return fail(err, fiber.StatusInternalServerError)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
@@ -71,72 +100,51 @@ func Middleware(cfg Config) fiber.Handler {
 			Scope:   c.Method() + " " + c.OriginalURL(),
 			Request: c.Body(),
 		}
+		ran := false // the handlers ran for this request
+		var handlerErr error
 		res, err := cfg.Store.Do(ctx, tx, key, func(ctx context.Context) (pgidem.Response, error) {
+			ran = true
 			c.SetUserContext(ctx)
-			if err := c.Next(); err != nil {
-				return pgidem.Response{}, err
+			if handlerErr = c.Next(); handlerErr != nil {
+				return pgidem.Response{}, handlerErr
 			}
 			headers := make(map[string][]string)
 			c.Response().Header.VisitAll(func(k, v []byte) {
-				lk := strings.ToLower(string(k))
-				if !isFilteredHeader(lk) {
+				if lk := strings.ToLower(string(k)); mw.Stored(lk) {
 					headers[lk] = append(headers[lk], string(v))
 				}
 			})
-			body := append([]byte(nil), c.Response().Body()...)
 			return pgidem.Response{
 				Status:  c.Response().StatusCode(),
-				Body:    body,
+				Body:    append([]byte(nil), c.Response().Body()...),
 				Headers: headers,
 			}, nil
 		})
-		if err != nil {
-			status := fiber.StatusInternalServerError
-			switch {
-			case errors.Is(err, pgidem.ErrInvalidKey):
-				status = fiber.StatusBadRequest
-			case errors.Is(err, pgidem.ErrConflict), errors.Is(err, pgidem.ErrInProgress):
-				status = fiber.StatusConflict
-			}
-			return writeError(c, cfg.OnError, err, status)
+		if handlerErr != nil {
+			return handlerErr
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return writeError(c, cfg.OnError, err, fiber.StatusInternalServerError)
+		if err == nil {
+			err = tx.Commit(ctx)
+			if err == nil && ran {
+				return nil // the handlers already wrote the response
+			}
+		}
+		if err != nil {
+			if ran {
+				// Nothing was committed: do not send what the handlers wrote.
+				c.Response().Reset()
+			}
+			return fail(err, mw.Status(err))
 		}
 		for k, vals := range res.Headers {
-			for _, v := range vals {
-				c.Set(k, v)
+			for i, v := range vals {
+				if i == 0 {
+					c.Response().Header.Set(k, v)
+				} else {
+					c.Response().Header.Add(k, v)
+				}
 			}
 		}
 		return c.Status(res.Status).Send(res.Body)
 	}
-}
-
-func isValidKey(s string) bool {
-	if strings.TrimSpace(s) == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-func isFilteredHeader(lowerName string) bool {
-	switch lowerName {
-	case "set-cookie", "connection", "keep-alive", "proxy-authenticate",
-		"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade":
-		return true
-	default:
-		return false
-	}
-}
-
-func writeError(c *fiber.Ctx, onErr func(*fiber.Ctx, error) error, err error, status int) error {
-	if onErr != nil {
-		return onErr(c, err)
-	}
-	return c.Status(status).SendString(err.Error())
 }
