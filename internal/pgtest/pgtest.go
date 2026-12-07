@@ -33,6 +33,9 @@ const (
 	EnvCitusURL = "PGIDEM_TEST_CITUS_URL"
 )
 
+// maxConns is the size of a test's connection pool.
+const maxConns = 32
+
 // DB is a connection pool plus a pgidem table in a schema private to one test.
 type DB struct {
 	Pool  *pgxpool.Pool
@@ -65,7 +68,14 @@ func create(t testing.TB, env string, ddlFor func(string) (string, error), setup
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatalf("pgtest: connect: %v", err)
+	}
+	// The default is the number of CPUs. Tests that hold several
+	// transactions open at once must not depend on the machine's size.
+	cfg.MaxConns = maxConns
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("pgtest: connect: %v", err)
 	}
