@@ -61,12 +61,13 @@ tx, _ := pool.Begin(ctx)
 defer tx.Rollback(ctx)
 
 key := pgidem.Key{
-	Subject:     userID,
-	Value:       r.Header.Get("Idempotency-Key"),
-	Fingerprint: pgidem.Fingerprint(r.Method, r.URL.Path, body),
+	Subject: userID,
+	Value:   r.Header.Get("Idempotency-Key"),
+	Scope:   "payments.create",
+	Request: body,
 }
 
-res, err := store.Do(ctx, pgxidem.Tx(tx), key, func(ctx context.Context) (pgidem.Response, error) {
+res, err := store.Do(ctx, pgxidem.Wrap(tx), key, func(ctx context.Context) (pgidem.Response, error) {
 	if err := chargeCard(ctx, tx); err != nil {
 		return pgidem.Response{}, err
 	}
@@ -94,12 +95,12 @@ if err := tx.Commit(ctx); err != nil {
 
 ```go
 // Periodic cleanup with jitter across instances
-go store.RunCleanupWithJitter(ctx, pgxidem.DB(pool), time.Minute, 10*time.Second, 1000, func(err error) {
+go store.RunCleanupWithJitter(ctx, pgxidem.Wrap(pool), time.Minute, 10*time.Second, 1000, func(err error) {
 	log.Printf("pgidem cleanup error: %v", err)
 })
 
 // Read-only key inspection
-status, err := store.Inspect(ctx, pgxidem.DB(pool), userID, keyVal)
+status, err := store.Inspect(ctx, pgxidem.Wrap(pool), userID, keyVal)
 ```
 
 ### 5. Repeats under a new key (`Dedup`)
