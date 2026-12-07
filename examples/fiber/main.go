@@ -43,6 +43,10 @@ func main() {
 	if _, err := pool.Exec(ctx, ddl); err != nil {
 		log.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS payments (
+		id bigserial PRIMARY KEY, user_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		log.Fatal(err)
+	}
 
 	store, err := pgidem.New(pgidem.Config{
 		Secret:           []byte("0123456789abcdef0123456789abcdef"),
@@ -75,10 +79,19 @@ func main() {
 			return "anonymous", nil
 		},
 	}), func(c *fiber.Ctx) error {
-		return c.Status(fiber.StatusCreated).JSON(fiber.Map{
-			"status":     "charged",
-			"created_at": time.Now().UTC().Format(time.RFC3339Nano),
-		})
+		// The middleware's transaction: the payment is committed together
+		// with the key and the stored response, or not at all.
+		tx, ok := fiberidem.TxFromContext(c.UserContext())
+		if !ok {
+			return fiber.NewError(fiber.StatusBadRequest, "Idempotency-Key header is required")
+		}
+		var id int64
+		if err := tx.QueryRow(c.UserContext(), `INSERT INTO payments (user_id) VALUES ($1) RETURNING id`,
+			c.Get("X-User-ID")).Scan(&id); err != nil {
+			// An error rolls the transaction back and stores nothing.
+			return err
+		}
+		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"status": "charged", "payment_id": id})
 	})
 
 	log.Println("listening on :8080")

@@ -6,6 +6,7 @@ package httpidem
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,19 @@ type Tx interface {
 	pgidem.DB
 	Commit(ctx context.Context) error
 	Rollback(ctx context.Context) error
+}
+
+// TxFromContext returns the transaction of the request, as BeginTx returned
+// it, when the handler runs behind the middleware for a request with a key.
+// Pass it the request's context, r.Context().
+//
+// Do the request's writes through it: they are committed together with the
+// key and the stored response, or not at all. Do not commit it or roll it
+// back; the middleware does. For a request without a key there is no
+// transaction and ok is false.
+func TxFromContext(ctx context.Context) (tx Tx, ok bool) {
+	tx, ok = mw.TxFrom(ctx).(Tx)
+	return tx, ok
 }
 
 // Config configures the HTTP idempotency middleware.
@@ -59,6 +73,10 @@ type Config struct {
 // The handler's response is buffered. It is sent, and stored for retries of
 // the key, only after the transaction has committed. Retries get the stored
 // status, body and headers, except Set-Cookie and hop-by-hop headers.
+//
+// The handler finds the transaction with TxFromContext. A response with a
+// 5xx status counts as a failure: it is sent, but the transaction is rolled
+// back and nothing is stored, so a retry of the key runs the handler again.
 //
 // Middleware panics if a required Config field is missing.
 func Middleware(cfg Config) func(http.Handler) http.Handler {
@@ -131,9 +149,18 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 			var rec *responseRecorder // set when the handler ran for this request
 			res, err := cfg.Store.Do(ctx, tx, key, func(ctx context.Context) (pgidem.Response, error) {
 				rec = &responseRecorder{header: make(http.Header)}
-				next.ServeHTTP(rec, r.WithContext(ctx))
-				return rec.response(), nil
+				next.ServeHTTP(rec, r.WithContext(mw.WithTx(ctx, tx)))
+				resp := rec.response()
+				if mw.Failed(resp.Status) {
+					return resp, mw.ErrFailed
+				}
+				return resp, nil
 			})
+			if errors.Is(err, mw.ErrFailed) {
+				// Do undid the claim; the deferred Rollback undoes the rest.
+				rec.send(w)
+				return
+			}
 			if err != nil {
 				fail(err, mw.Status(err))
 				return
@@ -142,18 +169,14 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 				fail(err, http.StatusInternalServerError)
 				return
 			}
-			h := w.Header()
 			if rec != nil {
-				// The first answer carries every header the handler set,
-				// including those that are not stored for retries.
-				for k, vals := range rec.header {
-					h[k] = vals
-				}
-			} else {
-				for k, vals := range res.Headers {
-					for _, v := range vals {
-						h.Add(k, v)
-					}
+				rec.send(w)
+				return
+			}
+			h := w.Header()
+			for k, vals := range res.Headers {
+				for _, v := range vals {
+					h.Add(k, v)
 				}
 			}
 			w.WriteHeader(res.Status)
@@ -181,6 +204,17 @@ func (r *responseRecorder) WriteHeader(status int) {
 func (r *responseRecorder) Write(b []byte) (int, error) {
 	r.WriteHeader(http.StatusOK)
 	return r.body.Write(b)
+}
+
+// send writes the handler's response to w with every header the handler
+// set, including those that are not stored for retries.
+func (r *responseRecorder) send(w http.ResponseWriter) {
+	h := w.Header()
+	for k, vals := range r.header {
+		h[k] = vals
+	}
+	w.WriteHeader(r.status)
+	_, _ = w.Write(r.body.Bytes())
 }
 
 // response returns what is stored for retries.

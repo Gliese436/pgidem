@@ -5,6 +5,7 @@ package fiberidem
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -24,6 +25,19 @@ type Tx interface {
 	pgidem.DB
 	Commit(ctx context.Context) error
 	Rollback(ctx context.Context) error
+}
+
+// TxFromContext returns the transaction of the request, as BeginTx returned
+// it, when the handler runs behind the middleware for a request with a key.
+// Pass it the handler's context, c.UserContext().
+//
+// Do the request's writes through it: they are committed together with the
+// key and the stored response, or not at all. Do not commit it or roll it
+// back; the middleware does. For a request without a key there is no
+// transaction and ok is false.
+func TxFromContext(ctx context.Context) (tx Tx, ok bool) {
+	tx, ok = mw.TxFrom(ctx).(Tx)
+	return tx, ok
 }
 
 // Config configures the Fiber idempotency middleware.
@@ -53,7 +67,10 @@ type Config struct {
 // once they return without an error. Retries get the stored status, body and
 // headers, except Set-Cookie and hop-by-hop headers. An error from a handler
 // rolls the transaction back, stores nothing, and goes on to Fiber's error
-// handler as it would without the middleware.
+// handler as it would without the middleware. So does a response with a 5xx
+// status: it is sent, but a retry of the key runs the handlers again.
+//
+// The handlers find the transaction with TxFromContext.
 //
 // Middleware panics if a required Config field is missing.
 func Middleware(cfg Config) fiber.Handler {
@@ -104,9 +121,12 @@ func Middleware(cfg Config) fiber.Handler {
 		var handlerErr error
 		res, err := cfg.Store.Do(ctx, tx, key, func(ctx context.Context) (pgidem.Response, error) {
 			ran = true
-			c.SetUserContext(ctx)
+			c.SetUserContext(mw.WithTx(ctx, tx))
 			if handlerErr = c.Next(); handlerErr != nil {
 				return pgidem.Response{}, handlerErr
+			}
+			if mw.Failed(c.Response().StatusCode()) {
+				return pgidem.Response{}, mw.ErrFailed
 			}
 			headers := make(map[string][]string)
 			c.Response().Header.VisitAll(func(k, v []byte) {
@@ -122,6 +142,10 @@ func Middleware(cfg Config) fiber.Handler {
 		})
 		if handlerErr != nil {
 			return handlerErr
+		}
+		if errors.Is(err, mw.ErrFailed) {
+			// Do undid the claim; the deferred Rollback undoes the rest.
+			return nil // the handlers already wrote the response
 		}
 		if err == nil {
 			err = tx.Commit(ctx)

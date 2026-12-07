@@ -3,6 +3,7 @@
 package mw
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -26,6 +27,24 @@ func Status(err error) int {
 		return http.StatusInternalServerError
 	}
 }
+
+// ErrFailed is returned to Store.Do by an adapter whose handler answered
+// with a server error, so that Do undoes the claim and the handler's work.
+var ErrFailed = errors.New("pgidem: the handler answered with a server error")
+
+// Failed reports whether a handler's status is a failure: its transaction
+// is rolled back and its response is not stored, so a retry runs it again.
+func Failed(status int) bool { return status >= http.StatusInternalServerError }
+
+type txKey struct{}
+
+// WithTx returns ctx carrying the request's transaction for the handler.
+func WithTx(ctx context.Context, tx any) context.Context {
+	return context.WithValue(ctx, txKey{}, tx)
+}
+
+// TxFrom returns the transaction stored by WithTx, or nil.
+func TxFrom(ctx context.Context) any { return ctx.Value(txKey{}) }
 
 // Message returns the response body for err answered with status. A client
 // error says what is wrong with the request. A server error may quote the
