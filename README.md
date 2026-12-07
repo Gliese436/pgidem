@@ -18,6 +18,8 @@ replays that response to every retry.
 - **Framework-agnostic core**:
   - `httpidem`: `net/http` middleware
   - `fiberidem`: Fiber v2 middleware (separate Go module so core stays dependency-free)
+  - `fiberv3idem`: Fiber v3 middleware (separate Go module)
+  - Handlers write through the middleware's transaction (`TxFromContext`); a 5xx response rolls it back and is not stored
 - **Operational safety**:
   - `MaxResponseBytes` to bound stored response sizes
   - `Hooks` (`OnHit`, `OnMiss`, `OnConflict`, `OnInProgress`, `OnRetry`, `OnCleanup`) for metrics/logging

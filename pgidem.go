@@ -632,8 +632,13 @@ func (s *Store) save(ctx context.Context, tx DB, e *entry, resp Response, op str
 	if err != nil {
 		return fmt.Errorf("pgidem: %s: %w", op, err)
 	}
-	if _, err := tx.Exec(ctx, s.stmt.Save, e.key.Subject, e.key.Value, int32(resp.Status), resp.Body, e.ttl.Milliseconds(), headers); err != nil {
+	n, err := tx.Exec(ctx, s.stmt.Save, e.key.Subject, e.key.Value, int32(resp.Status), resp.Body, e.ttl.Milliseconds(), headers)
+	if err != nil {
 		return classify(op, err)
+	}
+	if n != 1 {
+		// The claimed row is gone, so a retry would run the operation again.
+		return fmt.Errorf("pgidem: %s: updated %d rows, want 1", op, n)
 	}
 	return nil
 }

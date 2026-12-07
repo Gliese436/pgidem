@@ -226,3 +226,23 @@ func TestDedupInvalid(t *testing.T) {
 		t.Errorf("DoMany with an empty Value: %v, want ErrInvalidKey", err)
 	}
 }
+
+// lostRowDB is a fakeDB whose claimed row disappears before the save.
+type lostRowDB struct{ *fakeDB }
+
+func (d lostRowDB) Exec(ctx context.Context, sql string, args ...any) (int64, error) {
+	if strings.HasPrefix(sql, "UPDATE") {
+		return 0, nil
+	}
+	return d.fakeDB.Exec(ctx, sql, args...)
+}
+
+// A save that updates no row is an error: reporting success would let a
+// retry run the operation a second time.
+func TestSaveOfLostRowFails(t *testing.T) {
+	s, calls := newStore(t), 0
+	_, err := s.Do(context.Background(), lostRowDB{newFakeDB()}, pgidem.Key{Subject: "u1", Value: "k1"}, counter(&calls))
+	if err == nil || !strings.Contains(err.Error(), "updated 0 rows") {
+		t.Fatalf("got %v, want an error about 0 updated rows", err)
+	}
+}

@@ -17,6 +17,8 @@ PostgreSQL 기반의 Go API용 트랜잭셔널 멱등성 키(Idempotency Key) �
 - **프레임워크 비의존 코어**:
   - `httpidem`: `net/http` 미들웨어
   - `fiberidem`: Fiber v2 미들웨어 (코어 의존성을 없애기 위해 별도 Go 모듈로 분리)
+  - `fiberv3idem`: Fiber v3 미들웨어 (별도 Go 모듈)
+  - 핸들러는 미들웨어의 트랜잭션(`TxFromContext`)으로 쓰기 작업을 하며, 5xx 응답은 롤백되고 저장되지 않습니다
 - **운영 안정성**:
   - `MaxResponseBytes`: 저장할 응답 본문 크기 제한
   - `Hooks` (`OnHit`, `OnMiss`, `OnConflict`, `OnInProgress`, `OnRetry`, `OnCleanup`): 메트릭/로깅 연동
