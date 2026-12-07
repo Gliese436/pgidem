@@ -160,13 +160,18 @@ func testRunCleanupDrainsBacklog(t *testing.T, db *pgtest.DB) {
 	}
 	time.Sleep(50 * time.Millisecond)
 
+	const interval = 500 * time.Millisecond
+	start := time.Now()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.RunCleanup(ctx, pgxidem.Wrap(db.Pool), 100*time.Millisecond, 3, func(err error) { t.Errorf("cleanup: %v", err) })
+		s.RunCleanup(ctx, pgxidem.Wrap(db.Pool), interval, 3, func(err error) { t.Errorf("cleanup: %v", err) })
 	}()
-	// One round comes after 100ms; the next would only come 100ms later.
-	time.Sleep(170 * time.Millisecond)
+	// The first round starts after one interval. Without draining, the
+	// third batch would only come after three.
+	for deleted.Load() < keys && time.Since(start) < 2*interval-50*time.Millisecond {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := deleted.Load(); n != keys {
 		t.Errorf("deleted %d keys in the first round, want %d", n, keys)
 	}
