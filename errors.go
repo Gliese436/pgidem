@@ -12,8 +12,8 @@ var (
 	ErrConflict = errors.New("pgidem: idempotency key reused with a different request")
 
 	// ErrInvalidKey is returned when a subject is empty, a key is empty
-	// without Key.Dedup, either is too long
-	// (MaxKeyLen, MaxSubjectLen) or malformed,
+	// without Key.Dedup, a subject, key or scope is too long
+	// (MaxSubjectLen, MaxKeyLen, MaxScopeLen) or malformed,
 	// or when DoMany receives the same key twice or more than Config.MaxKeys,
 	// or when Key.Dedup has a Window under 1ms or is passed to DoMany with
 	// several keys.
@@ -38,8 +38,9 @@ var (
 	// Adapters translate their driver's own "no rows" error into this value.
 	ErrNoRows = errors.New("pgidem: no rows in result set")
 
-	// ErrResponseTooLarge is returned when a response body exceeds Config.MaxResponseBytes.
-	ErrResponseTooLarge = errors.New("pgidem: response body exceeds MaxResponseBytes")
+	// ErrResponseTooLarge is returned when a response, its body and headers
+	// together, exceeds Config.MaxResponseBytes.
+	ErrResponseTooLarge = errors.New("pgidem: response exceeds MaxResponseBytes")
 )
 
 // sqlStater is implemented by driver errors that carry a SQLSTATE code,

@@ -1,6 +1,7 @@
 package pgidem
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +32,9 @@ const MaxKeyLen = 255
 // MaxSubjectLen is the maximum length of a subject in bytes. Together with
 // the key it must fit in one entry of the table's primary key index.
 const MaxSubjectLen = 1024
+
+// MaxScopeLen is the maximum length of a scope in bytes.
+const MaxScopeLen = 1024
 
 // DefaultMaxKeys is the most keys one DoMany call accepts when
 // Config.MaxKeys is zero.
@@ -93,13 +98,19 @@ type Config struct {
 	Distributed bool
 	// Hooks receives lifecycle events for metrics or logging.
 	Hooks Hooks
-	// MaxResponseBytes bounds the size of Response.Body in bytes. Zero means
-	// no limit. If exceeded, Do returns ErrResponseTooLarge.
+	// MaxResponseBytes bounds the size of a response in bytes: its Body plus
+	// the names and values of its Headers. Zero means no limit. If exceeded,
+	// Do returns ErrResponseTooLarge.
 	MaxResponseBytes int
 }
 
 // Hooks receives lifecycle events from a Store for metrics or logging.
 // Any nil callback is ignored.
+//
+// Do and DoMany call exactly one of OnHit, OnMiss, OnConflict, OnInProgress
+// and OnRetry, or none when they fail for another reason. scope is the Scope
+// of the first key, or for OnConflict that of the key in conflict. Cleanup
+// calls OnCleanup with the number of keys it deleted.
 type Hooks struct {
 	OnHit        func(ctx context.Context, scope string)
 	OnMiss       func(ctx context.Context, scope string)
@@ -215,10 +226,17 @@ func New(cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{stmt: stmt, ttl: cfg.TTL, secret: append([]byte(nil), cfg.Secret...),
-		maxKeys: cfg.MaxKeys, maxResponseBytes: cfg.MaxResponseBytes, distributed: cfg.Distributed, hooks: cfg.Hooks}
+	s := &Store{
+		stmt:             stmt,
+		ttl:              cfg.TTL,
+		secret:           bytes.Clone(cfg.Secret),
+		maxKeys:          cfg.MaxKeys,
+		maxResponseBytes: cfg.MaxResponseBytes,
+		distributed:      cfg.Distributed,
+		hooks:            cfg.Hooks,
+	}
 	for _, sec := range cfg.AcceptedSecrets {
-		s.accepted = append(s.accepted, append([]byte{}, sec...))
+		s.accepted = append(s.accepted, bytes.Clone(sec))
 	}
 	if cfg.LockTimeout > 0 {
 		s.lockTimeout = strconv.FormatInt(cfg.LockTimeout.Milliseconds(), 10) + "ms"
@@ -258,33 +276,9 @@ func (s *Store) Do(ctx context.Context, tx DB, key Key, fn func(ctx context.Cont
 // completed by different earlier calls are reported as ErrConflict. On error,
 // DoMany undoes its work as Do does.
 func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
-	if len(keys) == 0 {
-		return nil, ErrInvalidKey
-	}
-	if len(keys) > s.maxKeys {
-		return nil, fmt.Errorf("%w: %d keys, at most %d allowed", ErrInvalidKey, len(keys), s.maxKeys)
-	}
-	order := make([]int, len(keys))
-	for i := range keys {
-		if err := validate(keys[i]); err != nil {
-			return nil, err
-		}
-		if keys[i].Dedup != nil && len(keys) > 1 {
-			return nil, fmt.Errorf("%w: Dedup is only supported with a single key", ErrInvalidKey)
-		}
-		order[i] = i
-	}
-	sort.Slice(order, func(a, b int) bool {
-		ka, kb := keys[order[a]], keys[order[b]]
-		if ka.Subject != kb.Subject {
-			return ka.Subject < kb.Subject
-		}
-		return ka.Value < kb.Value
-	})
-	for i := 1; i < len(order); i++ {
-		if prev, cur := keys[order[i-1]], keys[order[i]]; prev.Subject == cur.Subject && prev.Value == cur.Value {
-			return nil, ErrInvalidKey
-		}
+	c, err := s.newCall(keys)
+	if err != nil {
+		return nil, err
 	}
 
 	if _, err := tx.Exec(ctx, "SAVEPOINT "+savepoint); err != nil {
@@ -306,7 +300,7 @@ func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx conte
 			undo()
 		}
 	}()
-	results, err := s.run(ctx, tx, keys, order, fn)
+	results, err := s.run(ctx, tx, c, fn)
 	returned = true
 	if err != nil {
 		undo()
@@ -321,38 +315,129 @@ func (s *Store) DoMany(ctx context.Context, tx DB, keys []Key, fn func(ctx conte
 // savepoint is taken by DoMany before claiming keys and rolled back on error.
 const savepoint = "pgidem_do"
 
+// call is one Do or DoMany call: its keys and the rows claimed for them.
+type call struct {
+	n     int    // number of keys the caller passed, and of results
+	scope string // the first key's scope, reported to Hooks
+	// own holds the caller's keys in the order they are locked. It is empty
+	// for a request with Key.Dedup and no Value, which has no key to claim.
+	own []*entry
+	// content is the content key of a request with Key.Dedup, or nil.
+	content *entry
+}
+
+// entry is one key of a call and the row claimed for it.
+type entry struct {
+	key Key
+	pos int           // index in the caller's keys, and in the results
+	ttl time.Duration // how long the key lives from its claim and from its save
+	row row
+}
+
+// row is the stored state of a key.
+type row struct {
+	want, stored []byte // fingerprint of this request, and the one in the table
+	status       *int32 // nil while the key is in progress
+	body         []byte
+	headers      []byte // JSON, or nil for none
+}
+
+func (r row) completed() bool { return r.status != nil }
+
+// response returns the response stored in a completed row.
+func (r row) response() Response {
+	return Response{Status: int(*r.status), Body: nonNil(r.body), Headers: decodeHeaders(r.headers)}
+}
+
+// newCall validates keys and puts them in lock order.
+func (s *Store) newCall(keys []Key) (*call, error) {
+	if len(keys) == 0 {
+		return nil, ErrInvalidKey
+	}
+	if len(keys) > s.maxKeys {
+		return nil, fmt.Errorf("%w: %d keys, at most %d allowed", ErrInvalidKey, len(keys), s.maxKeys)
+	}
+	c := &call{n: len(keys), scope: keys[0].Scope}
+	for i, key := range keys {
+		if err := validate(key); err != nil {
+			return nil, err
+		}
+		if key.Dedup != nil && len(keys) > 1 {
+			return nil, fmt.Errorf("%w: Dedup is only supported with a single key", ErrInvalidKey)
+		}
+		if key.Value == "" {
+			continue // validate allows this only with Dedup
+		}
+		c.own = append(c.own, &entry{key: key, pos: i, ttl: s.ttl,
+			row: row{want: fingerprint.Sum(s.secret, key.Scope, key.Request)}})
+	}
+	sort.Slice(c.own, func(a, b int) bool {
+		ka, kb := c.own[a].key, c.own[b].key
+		if ka.Subject != kb.Subject {
+			return ka.Subject < kb.Subject
+		}
+		return ka.Value < kb.Value
+	})
+	for i := 1; i < len(c.own); i++ {
+		if prev, cur := c.own[i-1].key, c.own[i].key; prev.Subject == cur.Subject && prev.Value == cur.Value {
+			return nil, fmt.Errorf("%w: the same key appears twice", ErrInvalidKey)
+		}
+	}
+	if keys[0].Dedup != nil {
+		c.content = s.contentEntry(keys[0])
+	}
+	return c, nil
+}
+
+// contentEntry returns the key under which a request with Key.Dedup records
+// its content. It shares the request's subject, and so its Citus shard. The
+// value is the content's fingerprint: it reveals nothing without Secret.
+func (s *Store) contentEntry(key Key) *entry {
+	content := key.Dedup.Content
+	if content == nil {
+		content = key.Request
+	}
+	sum := fingerprint.Sum(s.secret, key.Scope, content)
+	return &entry{
+		key: Key{Subject: key.Subject, Value: contentKeyPrefix + hex.EncodeToString(sum), Scope: key.Scope, Request: content},
+		ttl: key.Dedup.Window,
+		row: row{want: sum},
+	}
+}
+
+// contentKeyPrefix starts the value of every content key.
+const contentKeyPrefix = "pgidem-dedup:"
+
 // run claims the keys, then replays them or runs fn and saves its responses.
-func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
-	replay, dup, err := s.claimPhase(ctx, tx, keys, order)
-	if err != nil {
-		if errors.Is(err, ErrInProgress) && s.hooks.OnInProgress != nil {
-			s.hooks.OnInProgress(ctx, keys[0].Scope)
-		} else if errors.Is(err, ErrRetry) && s.hooks.OnRetry != nil {
-			s.hooks.OnRetry(ctx, keys[0].Scope)
+func (s *Store) run(ctx context.Context, tx DB, c *call, fn func(ctx context.Context) ([]Response, error)) ([]Result, error) {
+	if err := s.claimAll(ctx, tx, c); err != nil {
+		switch {
+		case errors.Is(err, ErrInProgress):
+			notify(ctx, s.hooks.OnInProgress, c.scope)
+		case errors.Is(err, ErrRetry):
+			notify(ctx, s.hooks.OnRetry, c.scope)
 		}
 		return nil, err
 	}
-	if replay != nil {
-		if s.hooks.OnHit != nil {
-			s.hooks.OnHit(ctx, keys[0].Scope)
+
+	results := make([]Result, c.n)
+	switch {
+	case len(c.own) > 0 && c.own[0].row.completed():
+		// claimOwn accepts only keys that are all completed or all new.
+		for _, e := range c.own {
+			results[e.pos] = Result{Response: e.row.response(), Replayed: true}
 		}
-		return replay, nil
-	}
-	results := make([]Result, len(keys))
-	if dup != nil && dup.row.status != nil {
+		notify(ctx, s.hooks.OnHit, c.scope)
+		return results, nil
+
+	case c.content != nil && c.content.row.completed():
 		// A repeat of a completed request: answer as it did, and remember
 		// that answer under this request's own key as well.
-		r := dup.row
-		results[0] = Result{Response: Response{Status: int(*r.status), Body: nonNil(r.body), Headers: decodeHeaders(r.headers)},
-			Replayed: true, Duplicate: true}
-		if keys[0].Value != "" {
-			if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
-				return nil, err
-			}
+		results[0] = Result{Response: c.content.row.response(), Replayed: true, Duplicate: true}
+		if err := s.saveAll(ctx, tx, c.own, results); err != nil {
+			return nil, err
 		}
-		if s.hooks.OnHit != nil {
-			s.hooks.OnHit(ctx, keys[0].Scope)
-		}
+		notify(ctx, s.hooks.OnHit, c.scope)
 		return results, nil
 	}
 
@@ -360,10 +445,10 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 	if err != nil {
 		return nil, err
 	}
-	if len(resps) != len(keys) {
-		return nil, fmt.Errorf("pgidem: operation returned %d responses for %d keys", len(resps), len(keys))
+	if len(resps) != c.n {
+		return nil, fmt.Errorf("pgidem: operation returned %d responses for %d keys", len(resps), c.n)
 	}
-	for _, resp := range resps {
+	for i, resp := range resps {
 		// The status column is an integer; a larger value would be
 		// truncated and replayed wrong.
 		if resp.Status < math.MinInt32 || resp.Status > math.MaxInt32 {
@@ -372,31 +457,27 @@ func (s *Store) run(ctx context.Context, tx DB, keys []Key, order []int, fn func
 		if s.maxResponseBytes > 0 && responseSize(resp) > s.maxResponseBytes {
 			return nil, ErrResponseTooLarge
 		}
-	}
-	for i, resp := range resps {
 		// A nil slice would be stored as NULL, which means "not completed".
 		resp.Body = nonNil(resp.Body)
 		results[i] = Result{Response: resp}
 	}
-	if keys[0].Value != "" {
-		if err := s.saveAll(ctx, tx, keys, order, results); err != nil {
+	if err := s.saveAll(ctx, tx, c.own, results); err != nil {
+		return nil, err
+	}
+	if c.content != nil {
+		if err := s.save(ctx, tx, c.content, results[0].Response, "save content"); err != nil {
 			return nil, err
 		}
 	}
-	if dup != nil {
-		r := results[0]
-		hdrJSON, err := encodeHeaders(r.Headers)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, s.stmt.Save, dup.key.Subject, dup.key.Value, int32(r.Status), r.Body, dup.window.Milliseconds(), hdrJSON); err != nil {
-			return nil, classify("save content", err)
-		}
-	}
-	if s.hooks.OnMiss != nil {
-		s.hooks.OnMiss(ctx, keys[0].Scope)
-	}
+	notify(ctx, s.hooks.OnMiss, c.scope)
 	return results, nil
+}
+
+// notify calls a Hooks callback if it is set.
+func notify(ctx context.Context, hook func(context.Context, string), scope string) {
+	if hook != nil {
+		hook(ctx, scope)
+	}
 }
 
 func nonNil(b []byte) []byte {
@@ -422,104 +503,88 @@ func decodeHeaders(b []byte) map[string][]string {
 	return h
 }
 
-// dupClaim is the content key of a request with Key.Dedup, claimed by run.
-type dupClaim struct {
-	key    Key
-	window time.Duration
-	row    row
-}
-
-// claimPhase claims the keys, applying LockTimeout around it. It returns the
-// results to replay when every key is completed. Otherwise, for a request
-// with Key.Dedup, it also claims the content key and returns it.
-func (s *Store) claimPhase(ctx context.Context, tx DB, keys []Key, order []int) ([]Result, *dupClaim, error) {
+// claimAll claims the call's keys, applying LockTimeout around it. Unless
+// the caller's own keys turn out to be completed, it then claims the content
+// key of a request with Key.Dedup: a key is checked before the content.
+func (s *Store) claimAll(ctx context.Context, tx DB, c *call) error {
 	if s.lockTimeout != "" {
 		restore, err := s.setLockTimeout(ctx, tx)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		// Best effort: if a claim failed, the transaction is aborted and
 		// DoMany's rollback to its savepoint restores the settings.
 		defer restore()
 	}
-	// validate allows an empty Value only with Dedup, which DoMany allows
-	// only for a single key: such a request has no key to claim.
-	if keys[0].Value != "" {
-		replay, err := s.claimKeys(ctx, tx, keys, order)
-		if err != nil || replay != nil {
-			return replay, nil, err
+	if len(c.own) > 0 {
+		if err := s.claimOwn(ctx, tx, c); err != nil {
+			return err
+		}
+		if c.own[0].row.completed() {
+			return nil
 		}
 	}
-	if keys[0].Dedup == nil {
-		return nil, nil, nil
+	if c.content == nil {
+		return nil
 	}
 	// The content key is claimed after the request's own key. Every request
 	// takes its key first and then at most this one row, so two requests
 	// never wait on each other in a cycle.
-	dup := s.contentKey(keys[0])
-	dup.row.want = fingerprint.Sum(s.secret, dup.key.Scope, dup.key.Request)
-	if err := s.claim(ctx, tx, dup.key, dup.window, &dup.row); err != nil {
-		return nil, nil, err
+	if err := s.claim(ctx, tx, c.content); err != nil {
+		return err
 	}
-	if !s.matches(dup.key, dup.row) {
+	if !s.matches(c.content) {
 		// The value is derived from the fingerprint, so this takes a client
 		// that sent a content key's value as its own key.
-		if s.hooks.OnConflict != nil {
-			s.hooks.OnConflict(ctx, dup.key.Scope)
+		notify(ctx, s.hooks.OnConflict, c.scope)
+		return ErrConflict
+	}
+	return nil
+}
+
+// claimOwn claims the caller's keys. It accepts them only if each belongs to
+// this request and they are all completed or all new.
+func (s *Store) claimOwn(ctx context.Context, tx DB, c *call) error {
+	if s.batched(len(c.own)) {
+		if err := s.claimMany(ctx, tx, c.own); err != nil {
+			return err
 		}
-		return nil, nil, ErrConflict
-	}
-	return nil, dup, nil
-}
-
-// contentKey returns the key under which a request with Key.Dedup records
-// its content. It shares the request's subject, and so its Citus shard. The
-// value is the content's fingerprint: it reveals nothing without Secret.
-func (s *Store) contentKey(key Key) *dupClaim {
-	content := key.Dedup.Content
-	if content == nil {
-		content = key.Request
-	}
-	value := contentKeyPrefix + hex.EncodeToString(fingerprint.Sum(s.secret, key.Scope, content))
-	return &dupClaim{key: Key{Subject: key.Subject, Value: value, Scope: key.Scope, Request: content}, window: key.Dedup.Window}
-}
-
-// contentKeyPrefix starts the value of every content key.
-const contentKeyPrefix = "pgidem-dedup:"
-
-// claimKeys claims the keys and returns the results to replay when all of them
-// are completed, or nil when fn must run.
-func (s *Store) claimKeys(ctx context.Context, tx DB, keys []Key, order []int) ([]Result, error) {
-	rows := make([]row, len(keys))
-	if err := s.claimAll(ctx, tx, keys, order, rows); err != nil {
-		return nil, err
+	} else {
+		for _, e := range c.own {
+			if err := s.claim(ctx, tx, e); err != nil {
+				return err
+			}
+		}
 	}
 	completed := 0
-	for i := range rows {
-		if !s.matches(keys[i], rows[i]) {
-			if s.hooks.OnConflict != nil {
-				s.hooks.OnConflict(ctx, keys[i].Scope)
-			}
-			return nil, ErrConflict
+	for _, e := range c.own {
+		if !s.matches(e) {
+			notify(ctx, s.hooks.OnConflict, e.key.Scope)
+			return ErrConflict
 		}
-		if rows[i].status != nil {
+		if e.row.completed() {
 			completed++
 		}
 	}
-	switch completed {
-	case 0:
-		return nil, nil
-	case len(keys):
-		results := make([]Result, len(keys))
-		for i, r := range rows {
-			results[i] = Result{Response: Response{Status: int(*r.status), Body: r.body, Headers: decodeHeaders(r.headers)}, Replayed: true}
+	if completed != 0 && completed != len(c.own) {
+		notify(ctx, s.hooks.OnConflict, c.scope)
+		return ErrConflict
+	}
+	return nil
+}
+
+// matches reports whether the stored fingerprint was made from the entry's
+// request with Secret or one of AcceptedSecrets.
+func (s *Store) matches(e *entry) bool {
+	if fingerprint.Equal(e.row.want, e.row.stored) {
+		return true
+	}
+	for _, sec := range s.accepted {
+		if fingerprint.Equal(fingerprint.Sum(sec, e.key.Scope, e.key.Request), e.row.stored) {
+			return true
 		}
-		return results, nil
 	}
-	if s.hooks.OnConflict != nil {
-		s.hooks.OnConflict(ctx, keys[0].Scope)
-	}
-	return nil, ErrConflict
+	return false
 }
 
 // batched reports whether n keys are claimed and saved with one statement
@@ -528,82 +593,58 @@ func (s *Store) claimKeys(ctx context.Context, tx DB, keys []Key, order []int) (
 // way that keeps the lock order, so distributed tables use one per key.
 func (s *Store) batched(n int) bool { return n > 1 && !s.distributed }
 
-// saveAll stores the responses of a completed operation.
-func (s *Store) saveAll(ctx context.Context, tx DB, keys []Key, order []int, results []Result) error {
-	if !s.batched(len(keys)) {
-		for _, i := range order {
-			r := results[i]
-			hdrJSON, err := encodeHeaders(r.Headers)
-			if err != nil {
+// saveAll stores the results of the caller's keys.
+func (s *Store) saveAll(ctx context.Context, tx DB, own []*entry, results []Result) error {
+	if !s.batched(len(own)) {
+		for _, e := range own {
+			if err := s.save(ctx, tx, e, results[e.pos].Response, "save response"); err != nil {
 				return err
-			}
-			if _, err := tx.Exec(ctx, s.stmt.Save, keys[i].Subject, keys[i].Value, int32(r.Status), r.Body, s.ttl.Milliseconds(), hdrJSON); err != nil {
-				return classify("save response", err)
 			}
 		}
 		return nil
 	}
-	subjects, values := keyArrays(keys, order)
-	statuses, bodies := make([]string, len(order)), make([]string, len(order))
-	for j, i := range order {
-		statuses[j] = strconv.Itoa(int(int32(results[i].Status)))
-		bodies[j] = base64.StdEncoding.EncodeToString(results[i].Body)
+	subjects, values := keyArrays(own)
+	statuses, bodies, headers := make([]string, len(own)), make([]string, len(own)), make([]string, len(own))
+	for j, e := range own {
+		resp := results[e.pos].Response
+		statuses[j] = strconv.Itoa(int(int32(resp.Status)))
+		bodies[j] = base64.StdEncoding.EncodeToString(resp.Body)
+		h, err := encodeHeaders(resp.Headers)
+		if err != nil {
+			return fmt.Errorf("pgidem: save responses: %w", err)
+		}
+		headers[j] = string(h) // "" is stored as NULL
 	}
-	n, err := tx.Exec(ctx, s.stmt.SaveMany, subjects, values, store.TextArray(statuses), store.TextArray(bodies), s.ttl.Milliseconds())
+	n, err := tx.Exec(ctx, s.stmt.SaveMany, subjects, values, store.TextArray(statuses), store.TextArray(bodies),
+		s.ttl.Milliseconds(), store.TextArray(headers))
 	if err != nil {
 		return classify("save responses", err)
 	}
-	if n != int64(len(keys)) {
-		return fmt.Errorf("pgidem: save responses: updated %d of %d keys", n, len(keys))
+	if n != int64(len(own)) {
+		return fmt.Errorf("pgidem: save responses: updated %d of %d keys", n, len(own))
 	}
 	return nil
 }
 
-// keyArrays returns the subjects and values of keys in the given order, as
-// array literals.
-func keyArrays(keys []Key, order []int) (subjects, values string) {
-	ss, vs := make([]string, len(order)), make([]string, len(order))
-	for j, i := range order {
-		ss[j], vs[j] = keys[i].Subject, keys[i].Value
+// save stores resp as the response of the entry's key and restarts its TTL.
+func (s *Store) save(ctx context.Context, tx DB, e *entry, resp Response, op string) error {
+	headers, err := encodeHeaders(resp.Headers)
+	if err != nil {
+		return fmt.Errorf("pgidem: %s: %w", op, err)
+	}
+	if _, err := tx.Exec(ctx, s.stmt.Save, e.key.Subject, e.key.Value, int32(resp.Status), resp.Body, e.ttl.Milliseconds(), headers); err != nil {
+		return classify(op, err)
+	}
+	return nil
+}
+
+// keyArrays returns the subjects and values of entries as array literals.
+func keyArrays(entries []*entry) (subjects, values string) {
+	ss, vs := make([]string, len(entries)), make([]string, len(entries))
+	for j, e := range entries {
+		ss[j], vs[j] = e.key.Subject, e.key.Value
 	}
 	return store.TextArray(ss), store.TextArray(vs)
-}
-
-type row struct {
-	want, stored []byte
-	status       *int32
-	body         []byte
-	headers      []byte
-}
-
-// matches reports whether the stored fingerprint was made from key's request
-// with Secret or one of AcceptedSecrets.
-func (s *Store) matches(key Key, r row) bool {
-	if fingerprint.Equal(r.want, r.stored) {
-		return true
-	}
-	for _, sec := range s.accepted {
-		if fingerprint.Equal(fingerprint.Sum(sec, key.Scope, key.Request), r.stored) {
-			return true
-		}
-	}
-	return false
-}
-
-// claimAll claims keys in the given order.
-func (s *Store) claimAll(ctx context.Context, tx DB, keys []Key, order []int, rows []row) error {
-	for _, i := range order {
-		rows[i].want = fingerprint.Sum(s.secret, keys[i].Scope, keys[i].Request)
-	}
-	if s.batched(len(keys)) {
-		return s.claimMany(ctx, tx, keys, order, rows)
-	}
-	for _, i := range order {
-		if err := s.claim(ctx, tx, keys[i], s.ttl, &rows[i]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // setLockTimeout applies LockTimeout to the transaction and returns a function
@@ -646,17 +687,16 @@ func quoteLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''
 
 // claimMany is claim for several keys, with one statement to claim them and
 // one to read those another request holds.
-func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, rows []row) error {
-	id := func(subject, value string) string { return subject + "\x00" + value }
-	pending := order
+func (s *Store) claimMany(ctx context.Context, tx DB, pending []*entry) error {
+	type id struct{ subject, value string }
 	// Two attempts, as in claim. A key retried in the second attempt is
 	// locked after keys that sort later; the rare deadlock this allows is
 	// detected by the server and reported as ErrRetry.
 	for range 2 {
-		subjects, values := keyArrays(keys, pending)
+		subjects, values := keyArrays(pending)
 		hashes := make([]string, len(pending))
-		for j, i := range pending {
-			hashes[j] = hex.EncodeToString(rows[i].want)
+		for j, e := range pending {
+			hashes[j] = hex.EncodeToString(e.row.want)
 		}
 		var out string
 		if err := tx.QueryRow(ctx, s.stmt.ClaimMany, subjects, values, store.TextArray(hashes), s.ttl.Milliseconds()).Scan(&out); err != nil {
@@ -666,16 +706,16 @@ func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, r
 		if err := json.Unmarshal([]byte(out), &claimed); err != nil {
 			return fmt.Errorf("pgidem: claim keys: %w", err)
 		}
-		mine := make(map[string]bool, len(claimed))
+		mine := make(map[id]bool, len(claimed))
 		for _, c := range claimed {
-			mine[id(c[0], c[1])] = true
+			mine[id{c[0], c[1]}] = true
 		}
-		var held []int
-		for _, i := range pending {
-			if mine[id(keys[i].Subject, keys[i].Value)] {
-				rows[i].stored = rows[i].want
+		var held []*entry
+		for _, e := range pending {
+			if mine[id{e.key.Subject, e.key.Value}] {
+				e.row.stored = e.row.want
 			} else {
-				held = append(held, i)
+				held = append(held, e)
 			}
 		}
 		if len(held) == 0 {
@@ -684,7 +724,7 @@ func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, r
 
 		// The claim statement waited for the locks of unexpired keys; a new
 		// statement sees their committed rows.
-		subjects, values = keyArrays(keys, held)
+		subjects, values = keyArrays(held)
 		if err := tx.QueryRow(ctx, s.stmt.LoadMany, subjects, values).Scan(&out); err != nil {
 			return classify("load keys", err)
 		}
@@ -692,27 +732,28 @@ func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, r
 			S, K, H string
 			St      *int32
 			R       *string
+			Hd      json.RawMessage
 		}
 		if err := json.Unmarshal([]byte(out), &loaded); err != nil {
 			return fmt.Errorf("pgidem: load keys: %w", err)
 		}
-		found := make(map[string]int, len(loaded))
+		found := make(map[id]int, len(loaded))
 		for j, l := range loaded {
-			found[id(l.S, l.K)] = j
+			found[id{l.S, l.K}] = j
 		}
 		pending = nil
-		for _, i := range held {
-			j, ok := found[id(keys[i].Subject, keys[i].Value)]
+		for _, e := range held {
+			j, ok := found[id{e.key.Subject, e.key.Value}]
 			if !ok {
-				pending = append(pending, i) // removed by Cleanup in between
+				pending = append(pending, e) // removed by Cleanup in between
 				continue
 			}
-			l, r := loaded[j], &rows[i]
+			l, r := loaded[j], &e.row
 			var err error
 			if r.stored, err = hex.DecodeString(l.H); err != nil {
 				return fmt.Errorf("pgidem: load keys: %w", err)
 			}
-			r.status = l.St
+			r.status, r.headers = l.St, l.Hd
 			if l.R != nil {
 				// encode(..., 'base64') wraps lines every 76 characters.
 				if r.body, err = base64.StdEncoding.DecodeString(strings.ReplaceAll(*l.R, "\n", "")); err != nil {
@@ -727,21 +768,22 @@ func (s *Store) claimMany(ctx context.Context, tx DB, keys []Key, order []int, r
 	return classify("claim keys", ErrNoRows)
 }
 
-// claim inserts or takes over the key, or reads it if another request holds it.
-// ttl is how long the claimed key lives until its response is saved.
-func (s *Store) claim(ctx context.Context, tx DB, key Key, ttl time.Duration, r *row) error {
+// claim inserts or takes over the entry's key, or reads it if another
+// request holds it.
+func (s *Store) claim(ctx context.Context, tx DB, e *entry) error {
+	r := &e.row
 	var err error
 	// Two attempts: the row can be removed by Cleanup between the two
 	// statements if it expired in that instant.
 	for range 2 {
-		err = tx.QueryRow(ctx, s.stmt.Claim, key.Subject, key.Value, r.want, ttl.Milliseconds()).
+		err = tx.QueryRow(ctx, s.stmt.Claim, e.key.Subject, e.key.Value, r.want, e.ttl.Milliseconds()).
 			Scan(&r.stored, &r.status, &r.body, &r.headers)
 		if !errors.Is(err, ErrNoRows) {
 			break
 		}
 		// An unexpired key exists. The claim statement waited for its lock;
 		// a new statement sees the committed row.
-		err = tx.QueryRow(ctx, s.stmt.Load, key.Subject, key.Value).Scan(&r.stored, &r.status, &r.body, &r.headers)
+		err = tx.QueryRow(ctx, s.stmt.Load, e.key.Subject, e.key.Value).Scan(&r.stored, &r.status, &r.body, &r.headers)
 		if !errors.Is(err, ErrNoRows) {
 			break
 		}
@@ -768,35 +810,57 @@ func (s *Store) Cleanup(ctx context.Context, db DB, limit int) (int64, error) {
 	if limit < 1 {
 		return 0, errors.New("pgidem: cleanup limit must be positive")
 	}
-	var n int64
-	var err error
+	stmt := s.stmt.Cleanup
 	if s.distributed {
-		n, err = db.Exec(ctx, s.stmt.CleanupDistributed, limit)
-	} else {
-		n, err = db.Exec(ctx, s.stmt.Cleanup, limit)
+		stmt = s.stmt.CleanupDistributed
 	}
+	n, err := db.Exec(ctx, stmt, limit)
 	if err != nil {
 		return 0, classify("cleanup", err)
+	}
+	if s.hooks.OnCleanup != nil {
+		s.hooks.OnCleanup(ctx, n)
 	}
 	return n, nil
 }
 
-// RunCleanup periodically calls Cleanup every interval with batchSize until ctx
-// is canceled. If onError is non-nil, it is called whenever Cleanup returns an
-// error.
+// RunCleanup calls Cleanup every interval until ctx is canceled. Each time,
+// it deletes batches of batchSize keys until no expired key is left, so a
+// backlog larger than one batch does not wait for the next interval. If
+// onError is non-nil, it is called whenever Cleanup returns an error.
 func (s *Store) RunCleanup(ctx context.Context, db DB, interval time.Duration, batchSize int, onError func(error)) {
+	s.RunCleanupWithJitter(ctx, db, interval, 0, batchSize, onError)
+}
+
+// RunCleanupWithJitter is RunCleanup with a random delay in [0, jitter) added
+// to every interval, so that instances started together do not all clean up
+// at the same moment.
+func (s *Store) RunCleanupWithJitter(ctx context.Context, db DB, interval, jitter time.Duration, batchSize int, onError func(error)) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		wait := interval
+		if jitter > 0 {
+			wait += time.Duration(rand.Int64N(int64(jitter)))
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			if _, err := s.Cleanup(ctx, db, batchSize); err != nil && onError != nil {
-				onError(err)
+		case <-timer.C:
+		}
+		for ctx.Err() == nil {
+			n, err := s.Cleanup(ctx, db, batchSize)
+			if err != nil {
+				if onError != nil && ctx.Err() == nil {
+					onError(err)
+				}
+				break
+			}
+			if n < int64(batchSize) {
+				break
 			}
 		}
 	}
@@ -804,10 +868,16 @@ func (s *Store) RunCleanup(ctx context.Context, db DB, interval time.Duration, b
 
 // KeyStatus describes the current stored state of an idempotency key.
 type KeyStatus struct {
-	Exists    bool
+	// Exists reports whether a request holds or completed the key. An
+	// expired key does not exist: the next request with it runs.
+	Exists bool
+	// Completed reports whether the key's response is stored. A key that
+	// exists but is not completed belongs to a request still in progress,
+	// which only a reader that sees uncommitted rows can observe.
 	Completed bool
 	Status    int
 	Body      []byte
+	Headers   map[string][]string
 }
 
 // Inspect returns the current stored state of (subject, key) without
@@ -816,25 +886,19 @@ func (s *Store) Inspect(ctx context.Context, db DB, subject, key string) (KeySta
 	if subject == "" || key == "" {
 		return KeyStatus{}, ErrInvalidKey
 	}
-	var stored []byte
-	var status *int32
-	var body []byte
-	err := db.QueryRow(ctx, s.stmt.Load, subject, key).Scan(&stored, &status, &body)
+	var r row
+	err := db.QueryRow(ctx, s.stmt.Inspect, subject, key).Scan(&r.stored, &r.status, &r.body, &r.headers)
 	if errors.Is(err, ErrNoRows) {
-		return KeyStatus{Exists: false}, nil
+		return KeyStatus{}, nil
 	}
 	if err != nil {
 		return KeyStatus{}, classify("inspect key", err)
 	}
-	if status == nil {
-		return KeyStatus{Exists: true, Completed: false}, nil
+	if !r.completed() {
+		return KeyStatus{Exists: true}, nil
 	}
-	return KeyStatus{
-		Exists:    true,
-		Completed: true,
-		Status:    int(*status),
-		Body:      body,
-	}, nil
+	resp := r.response()
+	return KeyStatus{Exists: true, Completed: true, Status: resp.Status, Body: resp.Body, Headers: resp.Headers}, nil
 }
 
 // ErrNoTable is returned by Check when the configured table does not exist.
@@ -889,7 +953,7 @@ func validate(key Key) error {
 			return ErrInvalidKey
 		}
 	}
-	if len(key.Scope) > 1024 {
+	if len(key.Scope) > MaxScopeLen {
 		return ErrInvalidKey
 	}
 	return nil
