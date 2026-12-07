@@ -3,7 +3,7 @@ module github.com/Gliese436/pgidem/fiberv3idem
 go 1.25.0
 
 require (
-	github.com/Gliese436/pgidem v0.0.0
+	github.com/Gliese436/pgidem v0.1.0
 	github.com/gofiber/fiber/v3 v3.0.0
 	github.com/jackc/pgx/v5 v5.13.0
 )

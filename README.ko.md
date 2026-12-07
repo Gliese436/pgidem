@@ -8,7 +8,7 @@ PostgreSQL 기반의 Go API용 트랜잭셔널 멱등성 키(Idempotency Key) �
 재시도 시 동일한 키를 재사용하면 `pgidem`은 요청을 **단 한 번만 실행**하고
 **비즈니스 로직과 같은 트랜잭션 내에 응답을 저장**한 뒤 모든 재시도에 동일한 응답을 재전송합니다.
 
-> 상태: 실험적(experimental). v1 이전에는 API가 변경될 수 있습니다.
+> 상태: v1 이전(v0.x). 마이너 릴리스에서도 API가 바뀔 수 있습니다. [CHANGELOG](CHANGELOG.md)를 보세요.
 
 ## 주요 기능
 
@@ -33,10 +33,11 @@ PostgreSQL 기반의 Go API용 트랜잭셔널 멱등성 키(Idempotency Key) �
 go get github.com/Gliese436/pgidem
 ```
 
-Fiber v2 미들웨어를 사용하는 경우:
+Fiber 미들웨어(코어가 Fiber에 의존하지 않도록 별도 모듈):
 
 ```sh
-go get github.com/Gliese436/pgidem/fiberidem
+go get github.com/Gliese436/pgidem/fiberidem   # Fiber v2
+go get github.com/Gliese436/pgidem/fiberv3idem # Fiber v3
 ```
 
 Go 1.25+ 및 PostgreSQL 15+ 환경이 필요합니다.
@@ -48,6 +49,11 @@ Go 1.25+ 및 PostgreSQL 15+ 환경이 필요합니다.
 ```go
 ddl, _ := schema.SQL("pgidem_keys") // Citus 환경은 schema.DistributedSQL 사용
 ```
+
+pgidem은 테이블을 직접 만들거나 바꾸지 않습니다. DDL을 애플리케이션의
+마이그레이션에 넣으세요. 테이블을 자기 스키마에 두는 애플리케이션은 스키마를
+붙인 이름(`schema.SQL("app.idempotency_keys")`)을 쓰면 되고, NULL을 허용하거나
+기본값이 있는 컬럼은 더해도 됩니다. 시작할 때 `store.Check`로 구조를 확인하세요.
 
 ### 2. 코어 `Store` 사용 (`pgx/v5`)
 
@@ -78,7 +84,8 @@ res, err := store.Do(ctx, pgxidem.Wrap(tx), key, func(ctx context.Context) (pgid
 	}, nil
 })
 if err != nil {
-	// ErrConflict (409), ErrInProgress (409/423), ErrResponseTooLarge 등
+	// ErrConflict, ErrInProgress, ErrRetry 등(아래 "에러" 참고),
+	// 또는 fn이 돌려준 에러 그대로
 	return err
 }
 
@@ -101,10 +108,52 @@ tx, ok := httpidem.TxFromContext(r.Context()) // 키가 없는 요청이면 ok�
 같은 키로 재시도하면 핸들러가 다시 실행됩니다. 4xx를 포함한 나머지 응답은
 저장되어 재생됩니다.
 
+두 옵션으로 이 동작을 바꿀 수 있습니다.
+
+- `Required: true`: 키가 없는 요청을 통과시키지 않고 400(`ErrInvalidKey`를 감싼 에러)으로 답합니다.
+- `Keep`: 저장할 상태 코드를 고릅니다. `func(s int) bool { return s < 400 }`이면 성공만
+  재생합니다. 4xx는 응답은 보내지만 롤백되므로 재시도하면 다시 실행됩니다.
+
+재생할 때는 핸들러를 실행하지 않으므로 핸들러 안의 검사(권한 등)는 반복되지 않습니다.
+재시도도 그 검사를 다시 거쳐야 한다면 미들웨어 앞에 두세요.
+
 - `net/http`: [`examples/nethttp`](examples/nethttp/README.ko.md)
 - `gofiber/fiber/v2`: [`examples/fiber`](examples/fiber/README.ko.md)
 
-### 4. 백그라운드 정리 및 상태 조회
+### 4. 자체 요청 파이프라인 안에서 쓰기
+
+요청마다 트랜잭션을 이미 여는 애플리케이션은 미들웨어 없이 그 트랜잭션으로
+`Do`를 부르면 됩니다(`pgx.Tx`나 `database/sql` 트랜잭션 아래의 `*pgx.Conn`은
+`pgxidem.Wrap(tx)`, `*sql.Tx`는 `sqlidem.Wrap(tx)`).
+
+1. 같은 트랜잭션에서 호출자의 현재 권한(세션, 멤버십, 역할)을 먼저 확인합니다.
+   재시도도 저장된 응답을 받기 전에 이 검사를 다시 거칩니다.
+2. `Do`를 부릅니다. `Subject`는 사용자, `Scope`는 경로, `Request`는 검증한 입력의
+   정규화 표현입니다. 같은 키로 다른 scope나 입력을 보내면 `ErrConflict`입니다.
+3. `fn` 안에서 최초 실행에만 필요한 조건(만료, 주문 상태, 쿠폰 상태 등)을 확인하고
+   씁니다. 재생에서는 `fn`이 실행되지 않으므로 이 조건을 다시 적용하지 않습니다.
+   `fn`이 에러를 돌려주면 그대로 돌아오고 아무것도 저장하지 않습니다.
+4. 커밋합니다.
+
+[`pgxidem`](pgxidem/example_test.go)의 `Example_ownTransaction`을 보세요.
+`Config.LockTimeout`을 두지 않으면 `Do`는 `lock_timeout`을 건드리지 않으므로,
+트랜잭션의 `SET LOCAL lock_timeout`이 동시 중복 요청의 대기 시간도 제한합니다.
+
+### 에러
+
+| 에러 | 뜻 | 보통의 HTTP 응답 |
+|---|---|---|
+| `ErrConflict` | 다른 scope나 요청에 키를 다시 씀 | 409 (또는 422) |
+| `ErrInvalidKey` | 비었거나 너무 길거나 형식이 틀린 subject, 키, scope | 400 |
+| `ErrInProgress` | 다른 요청이 잠금 제한 시간이 지나도록 키를 잡고 있음 | 409 또는 503 + Retry-After |
+| `ErrRetry` | 직렬화 실패나 교착. 아무것도 실행되지 않음 | 503 + Retry-After |
+| `ErrNotPrimary` | 쓰기를 받지 않는 데이터베이스 | 503 |
+| `ErrResponseTooLarge` | `Config.MaxResponseBytes`를 넘는 응답 | 500 |
+
+드라이버 에러는 `errors.As`로 그대로 꺼낼 수 있습니다. 잠금 제한 시간으로 생긴
+`ErrInProgress`도 SQLSTATE 55P03의 `*pgconn.PgError`를 감싸고 있습니다.
+
+### 5. 백그라운드 정리 및 상태 조회
 
 ```go
 // 인스턴스 간 부하 분산을 위해 Jitter를 포함한 주기적 정리
@@ -116,7 +165,7 @@ go store.RunCleanupWithJitter(ctx, pgxidem.Wrap(pool), time.Minute, 10*time.Seco
 status, err := store.Inspect(ctx, pgxidem.Wrap(pool), userID, keyVal)
 ```
 
-### 5. 새 키로 온 반복 요청 (`Dedup`)
+### 6. 새 키로 온 반복 요청 (`Dedup`)
 
 키는 같은 키를 다시 보내는 재시도만 잡습니다. 누를 때마다 새 키를 만드는 클라이언트라면 연타나 자동 재전송이 새 요청처럼 보입니다.
 `Key.Dedup`을 두면 같은 주체가 같은 scope에 같은 내용을 `Window` 안에 다시 보낸 요청도 반복으로 봅니다.
@@ -144,3 +193,5 @@ Secret을 교체하면 직전 `Window` 동안의 반복은 잊습니다.
 - [시나리오](docs/scenarios.ko.md) ([English](docs/scenarios.md))
 - [net/http 예제](examples/nethttp/README.ko.md) ([English](examples/nethttp/README.md))
 - [Fiber v2 예제](examples/fiber/README.ko.md) ([English](examples/fiber/README.md))
+- [스키마 마이그레이션](schema/README.ko.md) ([English](schema/README.md))
+- [변경 기록](CHANGELOG.md)
