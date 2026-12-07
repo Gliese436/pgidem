@@ -34,8 +34,8 @@ func newMockDB() *mockDB {
 }
 
 func (m *mockDB) Exec(_ context.Context, sql string, args ...any) (int64, error) {
-	if len(args) >= 5 {
-		// Save: subjectHash, keyHash, status(int32), body([]byte), headers([]byte), ...
+	if len(args) >= 6 {
+		// Save: subject, key, status(int32), body([]byte), ttl, headers([]byte)
 		k := fmt.Sprintf("%x:%x", args[0], args[1])
 		if r, ok := m.rows[k]; ok {
 			st := int(args[2].(int32))
@@ -43,7 +43,7 @@ func (m *mockDB) Exec(_ context.Context, sql string, args ...any) (int64, error)
 			if b, ok := args[3].([]byte); ok {
 				r.body = append([]byte(nil), b...)
 			}
-			if h, ok := args[4].([]byte); ok {
+			if h, ok := args[5].([]byte); ok {
 				r.headers = append([]byte(nil), h...)
 			}
 			return 1, nil

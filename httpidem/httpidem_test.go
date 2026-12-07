@@ -257,3 +257,32 @@ func TestMiddleware_RequiresConfig(t *testing.T) {
 	}()
 	Middleware(Config{})
 }
+
+// A body over MaxRequestBytes is answered with 413, through OnError if set.
+func TestMiddleware_RequestTooLarge(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		var got error
+		cfg := Config{
+			Store:           newTestStore(t),
+			BeginTx:         func(context.Context) (Tx, error) { t.Error("BeginTx called"); return nil, errors.New("unreachable") },
+			Subject:         func(*http.Request) (string, error) { return "user-1", nil },
+			MaxRequestBytes: 4,
+		}
+		want := http.StatusRequestEntityTooLarge
+		if custom {
+			want = http.StatusTeapot
+			cfg.OnError = func(w http.ResponseWriter, _ *http.Request, err error) {
+				got = err
+				w.WriteHeader(http.StatusTeapot)
+			}
+		}
+		h := Middleware(cfg)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("handler ran") }))
+		req := httptest.NewRequest(http.MethodPost, "/v1/items", strings.NewReader("12345"))
+		req.Header.Set(DefaultHeader, "key-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want || custom != errors.Is(got, ErrRequestTooLarge) {
+			t.Errorf("OnError set = %v: status %d, OnError got %v", custom, rec.Code, got)
+		}
+	}
+}

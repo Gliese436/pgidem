@@ -25,6 +25,10 @@ const DefaultMaxKeyLength = pgidem.MaxKeyLen
 // DefaultMaxRequestBytes is the default maximum request body size read for hashing (10 MiB).
 const DefaultMaxRequestBytes int64 = 10 << 20
 
+// ErrRequestTooLarge is the error of a request whose body is larger than
+// Config.MaxRequestBytes. It is answered with 413 Request Entity Too Large.
+var ErrRequestTooLarge = errors.New("httpidem: request body too large")
+
 // Tx represents a database transaction that can be committed or rolled back.
 type Tx interface {
 	pgidem.DB
@@ -126,7 +130,7 @@ func Middleware(cfg Config) func(http.Handler) http.Handler {
 					return
 				}
 				if int64(len(reqBody)) > maxReqBytes {
-					http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+					fail(ErrRequestTooLarge, http.StatusRequestEntityTooLarge)
 					return
 				}
 				r.Body = io.NopCloser(bytes.NewReader(reqBody))
