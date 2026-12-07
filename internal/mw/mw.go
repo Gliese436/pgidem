@@ -5,6 +5,7 @@ package mw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/Gliese436/pgidem"
@@ -29,12 +30,28 @@ func Status(err error) int {
 }
 
 // ErrFailed is returned to Store.Do by an adapter whose handler answered
-// with a server error, so that Do undoes the claim and the handler's work.
-var ErrFailed = errors.New("pgidem: the handler answered with a server error")
+// with a status that is not kept, so that Do undoes the claim and the
+// handler's work.
+var ErrFailed = errors.New("pgidem: the handler's response is not kept")
 
 // Failed reports whether a handler's status is a failure: its transaction
 // is rolled back and its response is not stored, so a retry runs it again.
 func Failed(status int) bool { return status >= http.StatusInternalServerError }
+
+// Keep returns the adapters' Config.Keep, or the default when it is nil:
+// every status that is not Failed.
+func Keep(keep func(status int) bool) func(status int) bool {
+	if keep != nil {
+		return keep
+	}
+	return func(status int) bool { return !Failed(status) }
+}
+
+// MissingKey is the error for a request without a key when Config.Required
+// is set. It wraps pgidem.ErrInvalidKey, so Status answers it with 400.
+func MissingKey(header string) error {
+	return fmt.Errorf("%w: the %s header is required", pgidem.ErrInvalidKey, header)
+}
 
 type txKey struct{}
 

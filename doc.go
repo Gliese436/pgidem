@@ -17,6 +17,11 @@
 // mistake: it rolls back to a savepoint taken before the key was claimed, so
 // neither the key nor any partial work from the failed request can commit.
 //
+// Do does not decide who may make a request. Check permissions before
+// calling Do, in the same transaction: a retry then passes them again before
+// it is answered with the stored response, while conditions checked inside
+// fn apply only to the first execution, which a replay does not repeat.
+//
 // When two requests with the same key arrive at the same time, the second one
 // waits on the row lock held by the first, then replays the first response
 // once it commits, or runs itself if the first rolls back. Set

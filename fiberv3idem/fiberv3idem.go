@@ -53,8 +53,20 @@ type Config struct {
 	// DefaultMaxKeyLength, which is also the most pgidem accepts.
 	MaxKeyLength int
 	// Header is the request header that carries the key. Defaults to
-	// DefaultHeader. A request without it passes through untouched.
+	// DefaultHeader. A request without it passes through untouched, unless
+	// Required is set.
 	Header string
+	// Required rejects a request without a key with 400 Bad Request (an
+	// error wrapping pgidem.ErrInvalidKey, passed to OnError if set),
+	// instead of passing it through. Use it on routes that must not run
+	// without a key, such as payments.
+	Required bool
+	// Keep reports whether a response with this status is stored and
+	// replayed to retries of the key. A response it rejects is sent, but the
+	// transaction is rolled back and nothing is stored, so a retry runs the
+	// handlers again. Defaults to every status below 500. To replay only
+	// successes, use func(status int) bool { return status < 400 }.
+	Keep func(status int) bool
 	// OnError, if set, writes the response for a request the middleware
 	// rejects or fails, in place of the default plain-text answer. Use
 	// errors.Is with pgidem's errors to tell them apart. An error returned
@@ -69,9 +81,14 @@ type Config struct {
 // headers, except Set-Cookie and hop-by-hop headers. An error from a handler
 // rolls the transaction back, stores nothing, and goes on to Fiber's error
 // handler as it would without the middleware. So does a response with a 5xx
-// status: it is sent, but a retry of the key runs the handlers again.
+// status, or any status Config.Keep rejects: it is sent, but a retry of the
+// key runs the handlers again.
 //
 // The handlers find the transaction with TxFromContext.
+//
+// A replay does not run the handlers, so checks made inside them, such as
+// authorization, are not repeated for retries. Run such checks before this
+// middleware if a retry must pass them again.
 //
 // Middleware panics if a required Config field is missing.
 func Middleware(cfg Config) fiber.Handler {
@@ -86,16 +103,20 @@ func Middleware(cfg Config) fiber.Handler {
 	if maxKeyLen <= 0 {
 		maxKeyLen = DefaultMaxKeyLength
 	}
+	keep := mw.Keep(cfg.Keep)
 	return func(c fiber.Ctx) error {
-		keyVal := c.Get(header)
-		if keyVal == "" {
-			return c.Next()
-		}
 		fail := func(err error, status int) error {
 			if cfg.OnError != nil {
 				return cfg.OnError(c, err)
 			}
 			return c.Status(status).SendString(mw.Message(status, err))
+		}
+		keyVal := c.Get(header)
+		if keyVal == "" {
+			if cfg.Required {
+				return fail(mw.MissingKey(header), fiber.StatusBadRequest)
+			}
+			return c.Next()
 		}
 		if len(keyVal) > maxKeyLen {
 			return fail(fmt.Errorf("%w: longer than %d bytes", pgidem.ErrInvalidKey, maxKeyLen), fiber.StatusBadRequest)
@@ -126,7 +147,7 @@ func Middleware(cfg Config) fiber.Handler {
 			if handlerErr = c.Next(); handlerErr != nil {
 				return pgidem.Response{}, handlerErr
 			}
-			if mw.Failed(c.Response().StatusCode()) {
+			if !keep(c.Response().StatusCode()) {
 				return pgidem.Response{}, mw.ErrFailed
 			}
 			headers := make(map[string][]string)
