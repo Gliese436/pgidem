@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,5 +95,61 @@ func TestHTTPIdemE2E(t *testing.T) {
 	code, _ = doReq("e2e-key-1", `{"amount":200}`)
 	if code != http.StatusConflict {
 		t.Fatalf("conflict: got %d, want 409", code)
+	}
+}
+
+// The first answer carries every header the handler set. A retry gets the
+// stored ones: every value of a repeated header, and no cookie.
+func TestHTTPIdemHeaders(t *testing.T) {
+	db := pgtest.New(t)
+	store, err := pgidem.New(pgidem.Config{Table: db.Table, Secret: []byte("0123456789abcdef0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	mw := httpidem.Middleware(httpidem.Config{
+		Store: store,
+		BeginTx: func(ctx context.Context) (httpidem.Tx, error) {
+			tx, err := db.Pool.Begin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return e2eTx{pgxidem.Wrap(tx), tx}, nil
+		},
+		Subject: func(*http.Request) (string, error) { return "e2e-user", nil },
+	})
+	srv := httptest.NewServer(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Add("Link", "</a>; rel=prev")
+		w.Header().Add("Link", "</b>; rel=next")
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "secret"})
+		w.WriteHeader(http.StatusCreated)
+		w.WriteHeader(http.StatusTeapot) // ignored, as by net/http
+		_, _ = w.Write([]byte("made"))
+	})))
+	defer srv.Close()
+
+	want := []string{"</a>; rel=prev", "</b>; rel=next"}
+	for i, wantCookie := range []bool{true, false} {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/items", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Idempotency-Key", "headers-1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated || string(body) != "made" || !reflect.DeepEqual(resp.Header.Values("Link"), want) {
+			t.Fatalf("request %d: %d %q %v", i, resp.StatusCode, body, resp.Header)
+		}
+		if got := resp.Header.Get("Set-Cookie") != ""; got != wantCookie {
+			t.Errorf("request %d: cookie sent = %v, want %v", i, got, wantCookie)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Errorf("handler ran %d times, want 1", calls.Load())
 	}
 }

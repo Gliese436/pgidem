@@ -191,3 +191,69 @@ func TestMiddleware_ConflictAndSubjectError(t *testing.T) {
 		t.Fatalf("expected 409, got %d", rec2.Code)
 	}
 }
+
+// OnError answers for every error of the middleware, not only the early ones.
+func TestMiddleware_OnErrorGetsConflict(t *testing.T) {
+	var got error
+	h := Middleware(Config{
+		Store: newTestStore(t),
+		BeginTx: func() func(context.Context) (Tx, error) {
+			tx := &mockTx{}
+			return func(context.Context) (Tx, error) { return tx, nil }
+		}(),
+		Subject: func(*http.Request) (string, error) { return "user-1", nil },
+		OnError: func(w http.ResponseWriter, _ *http.Request, err error) {
+			got = err
+			w.WriteHeader(http.StatusTeapot)
+		},
+	})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+
+	send := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/items", strings.NewReader(body))
+		req.Header.Set(DefaultHeader, "key-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := send(`{"a":1}`); code != http.StatusOK || got != nil {
+		t.Fatalf("first: %d, OnError got %v", code, got)
+	}
+	if code := send(`{"a":2}`); code != http.StatusTeapot || !errors.Is(got, pgidem.ErrConflict) {
+		t.Fatalf("conflict: %d, OnError got %v", code, got)
+	}
+}
+
+// Without OnError, a client error says what is wrong and a server error
+// does not quote the database.
+func TestMiddleware_DefaultErrorBodies(t *testing.T) {
+	h := Middleware(Config{
+		Store:   newTestStore(t),
+		BeginTx: func(context.Context) (Tx, error) { return nil, errors.New("dial tcp 10.0.0.5:5432: refused") },
+		Subject: func(*http.Request) (string, error) { return "user-1", nil },
+	})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+
+	for _, tc := range []struct {
+		key, want string
+		code      int
+	}{
+		{strings.Repeat("k", DefaultMaxKeyLength+1), "invalid idempotency key", http.StatusBadRequest},
+		{"key-1", "Internal Server Error\n", http.StatusInternalServerError},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/items", strings.NewReader(`{}`))
+		req.Header.Set(DefaultHeader, tc.key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "10.0.0.5") {
+			t.Errorf("key of %d bytes: %d %q, want %d containing %q", len(tc.key), rec.Code, rec.Body.String(), tc.code, tc.want)
+		}
+	}
+}
+
+func TestMiddleware_RequiresConfig(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("Middleware did not panic without Store, BeginTx and Subject")
+		}
+	}()
+	Middleware(Config{})
+}

@@ -255,7 +255,7 @@ func testCheckSchema(t *testing.T, db *pgtest.DB) {
 	ctx := context.Background()
 	ns := db.Table[:strings.IndexByte(db.Table, '.')]
 	const cols = `subject text NOT NULL, key text NOT NULL, request_hash bytea NOT NULL,
-		status integer, response bytea, created_at timestamptz NOT NULL DEFAULT now(),
+		status integer, response bytea, headers jsonb, created_at timestamptz NOT NULL DEFAULT now(),
 		expires_at timestamptz NOT NULL`
 
 	for _, tc := range []struct {
@@ -267,6 +267,7 @@ func testCheckSchema(t *testing.T, db *pgtest.DB) {
 		{"partial unique index", `CREATE TABLE {t} (` + cols + `); CREATE UNIQUE INDEX ON {t} (subject, key) WHERE status IS NOT NULL`, "no unique index on (subject, key)"},
 		{"deferrable unique", `CREATE TABLE {t} (` + cols + `, UNIQUE (subject, key) DEFERRABLE)`, "no unique index on (subject, key)"},
 		{"missing column", `CREATE TABLE {t} (subject text, key text, request_hash bytea, status integer, response bytea, expires_at timestamptz, PRIMARY KEY (subject, key))`, "column created_at is missing"},
+		{"no headers column", `CREATE TABLE {t} (` + strings.Replace(cols, "headers jsonb, ", "", 1) + `, PRIMARY KEY (subject, key))`, "column headers is missing"},
 		{"wrong type", `CREATE TABLE {t} (` + strings.Replace(cols, "status integer", "status text", 1) + `, PRIMARY KEY (subject, key))`, "column status has type text, want integer"},
 		{"not null status", `CREATE TABLE {t} (` + strings.Replace(cols, "status integer", "status integer NOT NULL", 1) + `, PRIMARY KEY (subject, key))`, "column status must allow NULL"},
 		{"required extra column", `CREATE TABLE {t} (` + cols + `, tenant int NOT NULL, PRIMARY KEY (subject, key))`, "column tenant is NOT NULL without a default"},

@@ -15,13 +15,17 @@ import (
 type Statements struct {
 	// Claim inserts a fresh key, or takes over an expired one.
 	// Args: subject, key, request_hash, ttl in milliseconds.
-	// Returns request_hash, status, response; no row when an unexpired key exists.
+	// Returns request_hash, status, response, headers; no row when an
+	// unexpired key exists.
 	Claim string
-	// Load reads an existing key. Args: subject, key.
+	// Load reads an existing key, expired or not. Args: subject, key.
+	// Returns the columns of Claim.
 	Load string
+	// Inspect is Load for unexpired keys only. Args: subject, key.
+	Inspect string
 	// Save stores the response of a completed request and restarts its TTL,
 	// so a slow request is still remembered for the full TTL after it finishes.
-	// Args: subject, key, status, response, ttl in milliseconds.
+	// Args: subject, key, status, response, ttl in milliseconds, headers.
 	Save string
 	// ClaimMany is Claim for several keys in one statement, for regular
 	// (not distributed) tables. Rows are inserted in the order of the input
@@ -32,10 +36,12 @@ type Statements struct {
 	ClaimMany string
 	// LoadMany is Load for several keys. Args: subjects, keys (TextArray).
 	// Returns one row: a JSON array of objects with s (subject), k (key),
-	// h (request hash in hex), st (status) and r (response in base64).
+	// h (request hash in hex), st (status), r (response in base64) and
+	// hd (headers).
 	LoadMany string
 	// SaveMany is Save for several keys. Args: subjects, keys, statuses,
-	// responses in base64 (all TextArray), ttl in ms.
+	// responses in base64 (all TextArray), ttl in ms, headers as JSON
+	// (TextArray; "" for none).
 	SaveMany string
 	// Cleanup deletes up to N expired keys, skipping rows that are in use. Args: limit.
 	Cleanup string
@@ -71,6 +77,9 @@ RETURNING request_hash, status, response, headers`,
 		Load: `SELECT request_hash, status, response, headers FROM ` + t + `
 WHERE subject = $1 AND key = $2`,
 
+		Inspect: `SELECT request_hash, status, response, headers FROM ` + t + `
+WHERE subject = $1 AND key = $2 AND expires_at > statement_timestamp()`,
+
 		Save: `UPDATE ` + t + ` SET status = $3, response = $4,
     expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond',
     headers = $6
@@ -83,19 +92,20 @@ SELECT u.subject, u.key, decode(u.hash, 'hex'),
 FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS u(subject, key, hash, ord)
 ORDER BY u.ord
 ON CONFLICT (subject, key) DO UPDATE
-SET request_hash = excluded.request_hash, status = NULL, response = NULL,
+SET request_hash = excluded.request_hash, status = NULL, response = NULL, headers = NULL,
     created_at = excluded.created_at, expires_at = excluded.expires_at
 WHERE k.expires_at <= excluded.created_at
 RETURNING k.subject, k.key)
 SELECT coalesce(json_agg(json_build_array(subject, key)), '[]')::text FROM claimed`,
 
 		LoadMany: `SELECT coalesce(json_agg(json_build_object('s', k.subject, 'k', k.key,
-    'h', encode(k.request_hash, 'hex'), 'st', k.status, 'r', encode(k.response, 'base64'))), '[]')::text
+    'h', encode(k.request_hash, 'hex'), 'st', k.status, 'r', encode(k.response, 'base64'), 'hd', k.headers)), '[]')::text
 FROM ` + t + ` k JOIN unnest($1::text[], $2::text[]) AS u(subject, key) USING (subject, key)`,
 
 		SaveMany: `UPDATE ` + t + ` AS k SET status = u.status, response = decode(u.response, 'base64'),
-    expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond'
-FROM unnest($1::text[], $2::text[], $3::int[], $4::text[]) AS u(subject, key, status, response)
+    expires_at = statement_timestamp() + $5::bigint * interval '1 millisecond',
+    headers = nullif(u.headers, '')::jsonb
+FROM unnest($1::text[], $2::text[], $3::int[], $4::text[], $6::text[]) AS u(subject, key, status, response, headers)
 WHERE k.subject = u.subject AND k.key = u.key`,
 
 		Cleanup: `DELETE FROM ` + t + ` WHERE (subject, key) IN (
@@ -125,8 +135,8 @@ const checkSQL = `WITH t(oid) AS (SELECT to_regclass('{{table}}')),
 want(attname, typ, nullable) AS (VALUES
     ('subject', 'text'::regtype, false), ('key', 'text', false),
     ('request_hash', 'bytea', false), ('status', 'integer', true),
-    ('response', 'bytea', true), ('created_at', 'timestamptz', false),
-    ('expires_at', 'timestamptz', false)),
+    ('response', 'bytea', true), ('headers', 'jsonb', true),
+    ('created_at', 'timestamptz', false), ('expires_at', 'timestamptz', false)),
 cols AS (
     SELECT a.attname::text AS attname, a.atttypid::regtype AS typ, a.attnotnull,
            a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '' AS hasdef
